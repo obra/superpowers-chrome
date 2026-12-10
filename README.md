@@ -40,6 +40,8 @@ cd ~/.claude/plugins/cache/superpowers-marketplace/superpowers-chrome/*/skills/b
 
 **Parallel MCPs on one host** (3.0+): the bridge auto-disambiguates the default profile. The first MCP claims `superpowers-chrome:9222`, the next silently falls through to `superpowers-chrome-2:9223`, then `-3:9224`, etc., each driving its own Chrome with its own profile dir. To intentionally **share** a Chrome between processes (e.g., a `chrome-ws` CLI session + a Claude MCP attaching to it), set a fixed profile via `CHROME_WS_PROFILE=name` (env var) or call `{action: "set_profile", payload: "name"}` at runtime — explicit profiles share rather than disambiguate.
 
+**Chrome lifetime:** a browser started by the MCP stays in the MCP's process group, and `CHROME_WS_LIFETIME` controls what happens after the session ends. The default `idle:1h` leaves Chrome running for fast reconnect but reaps it after an hour without use; `session` kills Chrome when the MCP exits; `persistent` never reaps. Idle reaping runs when any MCP starts a browser and skips profiles held by a live MCP. Durations accept `s`, `m`, `h`, or `d` (e.g. `idle:30m`).
+
 **Windows tip:** The tooling defaults to `127.0.0.1` for DevTools traffic. Override via `CHROME_WS_HOST` / `CHROME_WS_PORT` or `--port=N` if you forward Chrome elsewhere.
 
 **Linux/WSL2 tip:** For headed mode (visible browser), the MCP server needs the `DISPLAY` environment variable. If `show_browser` doesn't work, configure `"env": {"DISPLAY": ":0"}` in your MCP server config. See [mcp/README.md](mcp/README.md#linuxwsl2-headed-mode) for details. Running as root or inside a container is detected automatically and disables Chrome's sandbox; on a headless box add `CHROME_EXTRA_ARGS="--headless=new --disable-gpu"`.

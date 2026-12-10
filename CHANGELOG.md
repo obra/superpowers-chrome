@@ -4,6 +4,12 @@ All notable changes to the superpowers-chrome MCP project.
 
 ## [Unreleased]
 
+### Chrome lifecycle: idle reaping, exact orphan adoption, shared process group
+
+- **Orphan adoption no longer adopts the wrong process or profile.** `findOrphanChromeForProfile` matched `--user-data-dir` by substring, so `superpowers-chrome` also matched `superpowers-chrome-4`. It also did not skip Linux `--type=renderer`/`zygote`/etc. children, which inherit `--user-data-dir` and `--remote-debugging-port` from the browser. It now requires an exact `--user-data-dir` token, skips typed child processes, and records the PID that actually listens on the debug port. Live symptom before the fix: the base profile's `meta.json` pointed at a renderer belonging to `superpowers-chrome-4`, so two MCPs with different profile locks were driving the same Chrome.
+- **Chrome has a lifetime policy.** `CHROME_WS_LIFETIME=idle:1h` (the default) leaves Chrome running for reconnect but reaps it after an hour without use; `session` kills Chrome when the MCP exits; `persistent` never reaps. Idle reaping runs when any MCP starts a browser and skips profiles held by a live MCP.
+- **Chrome stays in the MCP's process group** (`detached: false`) so group-directed teardown signals reach it. Explicit shutdown and the idle reaper do the rest.
+
 ### Round 6 (jc, blocking -- element-scoped reads refused ordinary text everywhere; a fail-open depth bug; object keys unchecked)
 
 jc's own probe, run directly against `credential-guard.js`'s functions, reproduced three blocking issues in the round-5 state (`3382d73`):

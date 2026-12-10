@@ -274,8 +274,11 @@ function createSession({ host, port, _testFakes } = {}) {
     },
   });
 
-  const { startChrome, killChrome, showBrowser, hideBrowser, getBrowserMode, getChromePid, getActivePort, getProfileName, setProfileName } =
-    attachChromeProcess({ state, chromeHttp, getTabs, newTab });
+  const {
+    startChrome, killChrome, showBrowser, hideBrowser, getBrowserMode,
+    getChromePid, getActivePort, getProfileName, setProfileName,
+    shutdownChrome, reapIdleChromes,
+  } = attachChromeProcess({ state, chromeHttp, getTabs, newTab });
 
   const { enableConsoleLogging, getConsoleMessages, clearConsoleMessages } =
     attachConsoleLogging({ state, getPageSession });
@@ -426,6 +429,8 @@ function createSession({ host, port, _testFakes } = {}) {
     hideBrowser,
     getBrowserMode,
     getChromePid,
+    shutdownChrome,
+    reapIdleChromes,
 
     // Profile management
     getChromeProfileDir,

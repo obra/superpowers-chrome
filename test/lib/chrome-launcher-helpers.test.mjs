@@ -11,10 +11,79 @@ const {
   getChromeProfileDir,
   findPidOnPort,
   findOrphanChromeForProfile,
+  parseOrphanChromeFromPs,
   isPortFree,
   portFreeFromProbes,
   sandboxDisableNeeded,
 } = require('../../skills/browsing/lib/chrome-launcher-helpers.js');
+
+describe('parseOrphanChromeFromPs', () => {
+  const linuxProfile = '/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome';
+  const linuxMain = 'jesse     2922814  0.1  0.5 123456 78901 ?        Sl   Dec07   5:00 /opt/google/chrome/chrome --remote-debugging-port=9222 --user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome --no-first-run --no-default-browser-check';
+  const linuxRenderer = 'jesse      155337  0.0  0.1 123456 78901 ?        Sl   18:22   0:00 /opt/google/chrome/chrome --type=renderer --crashpad-handler-pid=2923175 --user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome --remote-debugging-port=9222';
+  const linuxZygote = 'jesse      2923195  0.0  0.0 123456 78901 ?        S    Dec07   0:00 /opt/google/chrome/chrome --type=zygote --user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome --remote-debugging-port=9222';
+
+  it('returns pid and port for the main browser process', () => {
+    assert.deepEqual(
+      parseOrphanChromeFromPs(linuxMain, linuxProfile, 'linux'),
+      { pid: 2922814, port: 9222 }
+    );
+  });
+
+  it('skips renderer and zygote children, which inherit both flags', () => {
+    assert.equal(parseOrphanChromeFromPs(linuxRenderer, linuxProfile, 'linux'), null);
+    assert.equal(parseOrphanChromeFromPs(linuxZygote, linuxProfile, 'linux'), null);
+  });
+
+  it('finds the main process even when a renderer appears first', () => {
+    const output = `${linuxRenderer}\n${linuxMain}`;
+    assert.deepEqual(
+      parseOrphanChromeFromPs(output, linuxProfile, 'linux'),
+      { pid: 2922814, port: 9222 }
+    );
+  });
+
+  it('does not match a profile whose name is a prefix of another', () => {
+    const otherProfileLine = linuxMain.replace(
+      '--user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome ',
+      '--user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome-4 '
+    );
+    assert.equal(parseOrphanChromeFromPs(otherProfileLine, linuxProfile, 'linux'), null);
+  });
+
+  it('treats regex metacharacters in the profile path literally', () => {
+    const oddProfile = '/tmp/a+b(1)/profile';
+    const line = `user 4242 0.0 0.0 1 1 ? S 00:00 0:00 /opt/google/chrome/chrome --remote-debugging-port=9333 --user-data-dir=${oddProfile} --no-first-run`;
+    assert.deepEqual(
+      parseOrphanChromeFromPs(line, oddProfile, 'linux'),
+      { pid: 4242, port: 9333 }
+    );
+    // A path that merely matches the unescaped regex must not match.
+    const decoy = '/tmp/aaab1/profile';
+    assert.equal(parseOrphanChromeFromPs(line, decoy, 'linux'), null);
+  });
+
+  it('skips macOS Chrome Helper processes', () => {
+    const macProfile = '/Users/jesse/Library/Caches/superpowers/browser-profiles/superpowers-chrome';
+    const helper = `jesse 777 0.0 0.1 1 1 ? S 00:00 0:00 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper --type=renderer --user-data-dir=${macProfile} --remote-debugging-port=9222`;
+    assert.equal(parseOrphanChromeFromPs(helper, macProfile, 'darwin'), null);
+    const main = `jesse 700 0.0 0.1 1 1 ? S 00:00 0:00 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --remote-debugging-port=9222 --user-data-dir=${macProfile}`;
+    assert.deepEqual(parseOrphanChromeFromPs(main, macProfile, 'darwin'), { pid: 700, port: 9222 });
+  });
+
+  it('parses Windows wmic-style lines and skips typed children', () => {
+    const winProfile = 'C:\\Users\\jesse\\AppData\\Local\\superpowers\\browser-profiles\\superpowers-chrome';
+    const main = `chrome.exe --remote-debugging-port=9222 --user-data-dir=${winProfile} --no-first-run ProcessId=4321`;
+    assert.deepEqual(parseOrphanChromeFromPs(main, winProfile, 'win32'), { pid: 4321, port: 9222 });
+    const renderer = `chrome.exe --type=renderer --remote-debugging-port=9222 --user-data-dir=${winProfile} ProcessId=4322`;
+    assert.equal(parseOrphanChromeFromPs(renderer, winProfile, 'win32'), null);
+  });
+
+  it('returns null when no process matches', () => {
+    assert.equal(parseOrphanChromeFromPs(linuxMain, '/no/such/profile', 'linux'), null);
+    assert.equal(parseOrphanChromeFromPs('', linuxProfile, 'linux'), null);
+  });
+});
 
 describe('chrome-launcher-helpers', () => {
   it('PORT_RANGE_START is 9222 (backward compat)', () => {

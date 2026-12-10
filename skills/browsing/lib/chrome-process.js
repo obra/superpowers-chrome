@@ -8,11 +8,19 @@ const {
   findOrphanChromeForProfile,
   buildChromeArgs,
   getChromeProfileDir,
+  getProfileMetaPath,
+  getXdgCacheHome,
 } = require('./chrome-launcher-helpers');
+const {
+  parseLifetime,
+  isIdleExpired,
+  planIdleReap,
+} = require('./chrome-lifetime');
 const profileLock = require('./profile-lock');
 const { spawn } = require('child_process');
-const { existsSync, mkdirSync } = require('fs');
+const { existsSync, mkdirSync, readdirSync, readFileSync, statSync } = require('fs');
 const os = require('os');
+const path = require('path');
 
 /**
  * Chrome process lifecycle + profile management. Reads and writes session
@@ -28,6 +36,11 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
   // Read-once derived constants from the per-session host-override.
   const CHROME_DEBUG_HOST = state.hostOverride.getHost();
   const CHROME_DEBUG_PORT = state.hostOverride.getPort();
+
+  // Lifetime policy for Chrome after this MCP exits. Parsed once per session;
+  // tests may inject state.chromeLifetime directly.
+  const lifetime = state.chromeLifetime || parseLifetime(process.env.CHROME_WS_LIFETIME);
+  state.chromeLifetime = lifetime;
 
   // Per-MCP-instance lock on the profile name. Acquired lazily on the first
   // startChrome that uses the default-derived profile. Released by the exit
@@ -73,9 +86,106 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
         state._profileLockPath = null;
       }
     };
+    const exitAfterSignal = (code) => {
+      Promise.resolve()
+        .then(() => shutdownChrome())
+        .catch(() => {})
+        .finally(() => { releaseOnce(); process.exit(code); });
+    };
     process.on('exit', releaseOnce);
-    process.on('SIGINT', () => { releaseOnce(); process.exit(130); });
-    process.on('SIGTERM', () => { releaseOnce(); process.exit(143); });
+    process.on('SIGINT', () => exitAfterSignal(130));
+    process.on('SIGTERM', () => exitAfterSignal(143));
+  }
+
+  function getProfilesDir() {
+    return path.join(getXdgCacheHome(), 'superpowers', 'browser-profiles');
+  }
+
+  function getMetaMtimeMs(profileName) {
+    try {
+      return statSync(getProfileMetaPath(profileName)).mtimeMs;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  // startChrome() runs before every browser action. Refresh lastUsedAt at
+  // most once a minute so idle reaping can distinguish a browser that is
+  // still in use from one abandoned by a dead session.
+  function touchProfileMeta(meta) {
+    const now = Date.now();
+    if (state._lastMetaTouch && now - state._lastMetaTouch < 60_000) return;
+    state._lastMetaTouch = now;
+    try {
+      writeProfileMeta(state.chromeProfileName, {
+        ...meta,
+        lastUsedAt: new Date(now).toISOString(),
+      });
+    } catch (_e) {
+      // Best effort — a read-only cache dir must not break browser actions.
+    }
+  }
+
+  let lastReapAt = 0;
+  async function reapIdleChromes() {
+    if (lifetime.mode !== 'idle') return;
+    const now = Date.now();
+    if (now - lastReapAt < 5 * 60_000) return;
+    lastReapAt = now;
+
+    const dir = getProfilesDir();
+    let files;
+    try { files = readdirSync(dir); } catch (_e) { return; }
+
+    const entries = [];
+    for (const file of files) {
+      if (!file.endsWith('.meta.json')) continue;
+      const profileName = file.slice(0, -'.meta.json'.length);
+      if (!profileName || profileName === state.chromeProfileName) continue;
+      const metaPath = path.join(dir, file);
+      let meta;
+      try { meta = JSON.parse(readFileSync(metaPath, 'utf8')); } catch (_e) { continue; }
+      let mtimeMs = null;
+      try { mtimeMs = statSync(metaPath).mtimeMs; } catch (_e) { /* keep null */ }
+      entries.push({ profileName, meta, mtimeMs });
+    }
+
+    const isLocked = (profileName) => {
+      const lock = profileLock.readLockFile(profileLock.getProfileLockPath(profileName));
+      return !!(lock && profileLock.isPidAlive(lock.pid));
+    };
+
+    const toReap = planIdleReap({ entries, nowMs: now, idleMs: lifetime.idleMs, isLocked });
+    for (const profileName of toReap) {
+      const entry = entries.find((e) => e.profileName === profileName);
+      const port = entry && entry.meta && entry.meta.port;
+      const pid = port ? findPidOnPort(port) : null;
+      if (!pid) continue; // Can't identify the browser process; leave it alone.
+      try { process.kill(pid, 'SIGTERM'); } catch (_e) { /* already gone */ }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      if (port && await isPortAlive(CHROME_DEBUG_HOST, port)) {
+        console.error(`Idle Chrome did not exit after SIGTERM (profile: ${profileName}, pid: ${pid})`);
+        continue;
+      }
+      clearProfileMeta(profileName);
+      console.error(`Reaped idle Chrome (profile: ${profileName}, pid: ${pid}, port: ${port})`);
+    }
+  }
+
+  let shutdownPromise = null;
+  function shutdownChrome() {
+    if (!shutdownPromise) {
+      shutdownPromise = (async () => {
+        if (lifetime.mode !== 'session') return;
+        if (!state.chromeEverActive) return;
+        // A wedged Chrome must not hold the MCP's exit open forever.
+        await Promise.race([
+          killChrome(),
+          new Promise((resolve) => setTimeout(resolve, 2000)),
+        ]);
+      })();
+    }
+    return shutdownPromise;
   }
 
   async function startChrome(headless = null, profileName = null, port = null) {
@@ -91,18 +201,46 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     // is contended; respects explicit profile choice.
     ensureProfileLock();
 
+    // Reap browsers abandoned by earlier sessions before doing anything else.
+    await reapIdleChromes();
+
     // --- Step 1: Reuse an already-running Chrome on this profile ---
     // Enables reconnection after MCP restart while Chrome is still alive.
     if (!port) {
       const meta = readProfileMeta(state.chromeProfileName);
       if (meta && meta.port) {
         if (await isPortAlive(CHROME_DEBUG_HOST, meta.port, meta.pid)) {
-          state.activePort = meta.port;
-          console.error(`Reconnected to existing Chrome (port: ${meta.port}, PID: ${meta.pid}, profile: ${state.chromeProfileName})`);
-          return false; // reconnected — no new Chrome spawned
+          const idleExpired = lifetime.mode === 'idle' && isIdleExpired(
+            meta, Date.now(), lifetime.idleMs, getMetaMtimeMs(state.chromeProfileName)
+          );
+          if (!idleExpired) {
+            state.activePort = meta.port;
+            state.chromeEverActive = true;
+            touchProfileMeta(meta);
+            console.error(`Reconnected to existing Chrome (port: ${meta.port}, PID: ${meta.pid}, profile: ${state.chromeProfileName})`);
+            return false; // reconnected — no new Chrome spawned
+          }
+
+          // Idle too long. Kill the browser process (the port listener, not
+          // the possibly-renderer pid in meta) and fall through to a fresh
+          // spawn. If the listener can't be identified, reconnect rather than
+          // risk a second Chrome on the same profile.
+          const pid = findPidOnPort(meta.port);
+          if (!pid) {
+            state.activePort = meta.port;
+            state.chromeEverActive = true;
+            touchProfileMeta(meta);
+            console.error(`Idle Chrome on port ${meta.port} could not be identified for reaping; reconnecting`);
+            return false;
+          }
+          try { process.kill(pid, 'SIGTERM'); } catch (_e) { /* already gone */ }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          clearProfileMeta(state.chromeProfileName);
+          state.chromeProcess = null;
+        } else {
+          // Stale meta.json — Chrome died without cleanup
+          clearProfileMeta(state.chromeProfileName);
         }
-        // Stale meta.json — Chrome died without cleanup
-        clearProfileMeta(state.chromeProfileName);
       }
 
       // --- Step 1.5: Adopt an orphan Chrome that holds our profile lock ---
@@ -112,8 +250,18 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       const orphanInfo = await Promise.resolve().then(() => findOrphanChromeForProfile(state.chromeProfileName));
       if (orphanInfo && await isPortAlive(CHROME_DEBUG_HOST, orphanInfo.port, orphanInfo.pid)) {
         state.activePort = orphanInfo.port;
-        // Persist meta.json so subsequent runs hit Step 1 directly.
-        writeProfileMeta(state.chromeProfileName, { port: orphanInfo.port, pid: orphanInfo.pid });
+        state.chromeEverActive = true;
+        // Persist meta.json so subsequent runs hit Step 1 directly. Include
+        // timestamps so the idle reaper can age this browser later.
+        const now = new Date().toISOString();
+        writeProfileMeta(state.chromeProfileName, {
+          port: orphanInfo.port,
+          pid: orphanInfo.pid,
+          profileName: state.chromeProfileName,
+          userDataDir: getChromeProfileDir(state.chromeProfileName),
+          startedAt: now,
+          lastUsedAt: now,
+        });
         console.error(`Adopted orphan Chrome (port: ${orphanInfo.port}, PID: ${orphanInfo.pid}, profile: ${state.chromeProfileName})`);
         return false; // adopted — no new Chrome spawned
       }
@@ -191,8 +339,11 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       chromeHeadless: state.chromeHeadless,
     });
 
+    // Keep Chrome in the MCP's process group so group-directed signals (host
+    // teardown, terminal SIGHUP) reach it too. Explicit shutdown and the idle
+    // reaper are what guarantee cleanup; the shared group is defense in depth.
     const proc = spawn(chromePath, args, {
-      detached: true,
+      detached: false,
       stdio: 'ignore'
     });
 
@@ -239,14 +390,17 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     }
 
     // --- Step 5: Persist port assignment in meta.json ---
+    const startedAt = new Date().toISOString();
     writeProfileMeta(state.chromeProfileName, {
       port: chosenPort,
       pid: proc.pid,
       headless: state.chromeHeadless,
       profileName: state.chromeProfileName,
       userDataDir: state.chromeUserDataDir,
-      startedAt: new Date().toISOString()
+      startedAt,
+      lastUsedAt: startedAt
     });
+    state.chromeEverActive = true;
 
     const mode = state.chromeHeadless ? 'headless' : 'headed';
     console.error(`Chrome started in ${mode} mode (PID: ${proc.pid}, port: ${chosenPort}, profile: ${state.chromeProfileName})`);
@@ -281,6 +435,7 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       clearProfileMeta(state.chromeProfileName);
       state.chromeProcess = null;
       state.activePort = CHROME_DEBUG_PORT;
+      state.chromeEverActive = false;
       state.resetBridge?.();
       return;
     }
@@ -307,6 +462,7 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     clearProfileMeta(state.chromeProfileName);
     state.chromeProcess = null;
     state.activePort = CHROME_DEBUG_PORT;
+    state.chromeEverActive = false;
     state.resetBridge?.();
   }
 
@@ -458,6 +614,8 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     getActivePort,
     getProfileName,
     setProfileName,
+    shutdownChrome,
+    reapIdleChromes,
   };
 }
 

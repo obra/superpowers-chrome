@@ -1349,9 +1349,21 @@ function installHostLifecycleWatch(): (reason: string, code?: number) => void {
   const shutdown = (reason: string, code = 0) => {
     if (exiting) return;
     exiting = true;
-    // process.exit runs the 'exit' handlers that release the profile lock.
     console.error(`Chrome MCP server exiting: ${reason}`);
-    process.exit(code);
+    // CHROME_WS_LIFETIME=session kills Chrome here; idle/persistent leave it
+    // running for reconnect. process.exit runs the 'exit' handlers that
+    // release the profile lock.
+    const finish = () => process.exit(code);
+    Promise.resolve()
+      .then(() => (
+        typeof chromeLib.shutdownChrome === 'function'
+          ? chromeLib.shutdownChrome()
+          : undefined
+      ))
+      .catch((error) => {
+        console.error(`Chrome shutdown failed: ${error?.message ?? error}`);
+      })
+      .then(finish, finish);
   };
 
   // Primary signal. Covers a clean host shutdown and, because the pipe's write
