@@ -22,7 +22,7 @@ const { attachCookies } = require('./lib/cookies');
 const { attachViewport } = require('./lib/viewport');
 const { attachEvaluation } = require('./lib/evaluation');
 const { attachMouse } = require('./lib/mouse');
-const { attachChromeProcess } = require('./lib/chrome-process');
+const { attachChromeProcess, shutdownAllSessions } = require('./lib/chrome-process');
 const { attachCapture } = require('./lib/capture');
 const { attachNavigation } = require('./lib/navigation');
 const { attachKeyboardInput } = require('./lib/keyboard-input');
@@ -274,8 +274,11 @@ function createSession({ host, port, _testFakes } = {}) {
     },
   });
 
-  const { startChrome, killChrome, showBrowser, hideBrowser, getBrowserMode, getChromePid, getActivePort, getProfileName, setProfileName } =
-    attachChromeProcess({ state, chromeHttp, getTabs, newTab });
+  const {
+    startChrome, killChrome, showBrowser, hideBrowser, getBrowserMode,
+    getChromePid, getActivePort, getProfileName, setProfileName,
+    shutdownChrome, reapIdleChromes,
+  } = attachChromeProcess({ state, chromeHttp, getTabs, newTab });
 
   const { enableConsoleLogging, getConsoleMessages, clearConsoleMessages } =
     attachConsoleLogging({ state, getPageSession });
@@ -426,6 +429,9 @@ function createSession({ host, port, _testFakes } = {}) {
     hideBrowser,
     getBrowserMode,
     getChromePid,
+    shutdownChrome,
+    shutdownAllSessions,
+    reapIdleChromes,
 
     // Profile management
     getChromeProfileDir,

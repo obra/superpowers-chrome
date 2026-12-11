@@ -4,6 +4,15 @@ All notable changes to the superpowers-chrome MCP project.
 
 ## [Unreleased]
 
+### Chrome lifecycle: idle reaping, exact orphan adoption, shared process group
+
+- **Orphan adoption no longer adopts the wrong process or profile.** `findOrphanChromeForProfile` matched `--user-data-dir` by substring, so `superpowers-chrome` also matched `superpowers-chrome-4`. It also did not skip Linux `--type=renderer`/`zygote`/etc. children, which inherit `--user-data-dir` and `--remote-debugging-port` from the browser. It now requires an exact `--user-data-dir` token, skips typed child processes, and requires the debug-port listener to be that same process when `lsof` is available. Live symptom before the fix: the base profile's `meta.json` pointed at a renderer belonging to `superpowers-chrome-4`, so two MCPs with different profile locks were driving the same Chrome.
+- **Chrome has a lifetime policy.** `CHROME_WS_LIFETIME=idle:1h` (the default) leaves Chrome running for reconnect but reaps it after an hour without MCP activity; `session` kills Chrome when the MCP exits; `persistent` never reaps. Idle means no MCP tool calls, not no human interaction. In `session` mode, a Chrome orphaned by a crashed MCP is reaped the next time any MCP starts a browser.
+- **Process groups follow the lifetime.** `session` Chrome shares the MCP's process group; `idle`/`persistent` Chrome is detached into its own group so it survives MCP teardown for reconnect.
+- **Automatic lifecycle actions are identity-gated.** Reaping, reconnect, adoption, and port-fallback kills only touch a Chrome verified as the managed browser for that exact profile. A stale meta port reused by a dev server or a human's browser is never signaled. Session shutdown kills only Chrome the MCP itself spawned, not a reconnected or explicitly shared browser.
+- **Lifetime is per profile, not per sweeper.** Each launched Chrome records its `lifetime`/`idleMs` in `meta.json`. A session-mode MCP never reaps a `persistent` or not-yet-expired `idle` browser, and an idle MCP never reaps a `session` browser. Session-mode orphan reaping also finds meta-less Chromes, but only when they carry the `--superpowers-chrome-managed` launch marker, so a browser a human launched is never touched even if it uses a managed profile directory.
+- **Kills are bounded and races are rechecked.** SIGTERM escalates to SIGKILL after a bounded wait; the reaper re-reads lock and meta immediately before killing and before clearing; an existing but unreadable lock fails closed; meta is only cleared if it has not changed since it was read. One process-level signal handler awaits every session's shutdown before exiting.
+
 ### Round 6 (jc, blocking -- element-scoped reads refused ordinary text everywhere; a fail-open depth bug; object keys unchecked)
 
 jc's own probe, run directly against `credential-guard.js`'s functions, reproduced three blocking issues in the round-5 state (`3382d73`):

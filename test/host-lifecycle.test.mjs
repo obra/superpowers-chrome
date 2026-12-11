@@ -154,7 +154,10 @@ describe('host lifecycle', () => {
     proc.stdin.on('error', () => {});
     proc.stdin.write(Buffer.alloc(11 * 1024 * 1024, 'x'));
 
-    const exit = await waitForExit(proc, 5000);
+    // The 11MB frame has to be written and buffered before the SDK's 10MB
+    // ReadBuffer limit trips. On a loaded machine 5s is not enough for that
+    // alone; the assertion (exit code 1 and the error log) is unchanged.
+    const exit = await waitForExit(proc, 15000);
     if (!exit) {
       proc.kill('SIGKILL');
       assert.fail(`server still running 5s after oversized frame\nstderr:\n${getStderr()}`);

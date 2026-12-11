@@ -5,14 +5,73 @@ const {
   isPortAlive,
   findAvailablePort,
   findPidOnPort,
-  findOrphanChromeForProfile,
   buildChromeArgs,
   getChromeProfileDir,
+  getProfileMetaPath,
+  getXdgCacheHome,
+  isProcessForProfile,
+  resolveProfileChrome,
+  listManagedChromes,
+  PROCESS_INSPECTION_FAILED,
 } = require('./chrome-launcher-helpers');
+const {
+  parseLifetime,
+  isIdleExpired,
+  metaTouchIntervalMs,
+} = require('./chrome-lifetime');
 const profileLock = require('./profile-lock');
 const { spawn } = require('child_process');
-const { existsSync, mkdirSync } = require('fs');
+const { existsSync, mkdirSync, readdirSync, readFileSync, statSync, lstatSync } = require('fs');
 const os = require('os');
+const path = require('path');
+
+const PROFILE_NAME_RE = /^[a-zA-Z0-9_-]+$/;
+
+// One process-level signal path for every session created in this process.
+// Per-session handlers used to race: the first to finish called process.exit
+// before the others had killed their Chrome.
+const activeShutdowns = new Set();
+let signalHandlersInstalled = false;
+
+async function shutdownAllSessions() {
+  await Promise.all(
+    Array.from(activeShutdowns, (shutdown) => shutdown().catch(() => {}))
+  );
+}
+
+function installSignalHandlers() {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  const handle = (code) => {
+    shutdownAllSessions().finally(() => process.exit(code));
+  };
+  process.on('SIGINT', () => handle(130));
+  process.on('SIGTERM', () => handle(143));
+}
+
+// SIGTERM, wait, SIGKILL, wait. Returns true once the process is gone.
+async function terminatePid(pid, { termWaitMs = 1000, killWaitMs = 1000 } = {}) {
+  const pidNum = Number(pid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return true;
+
+  try { process.kill(pidNum, 'SIGTERM'); } catch (e) { return !!(e && e.code === 'ESRCH'); }
+
+  let deadline = Date.now() + termWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (!profileLock.isPidAlive(pidNum)) return true;
+  }
+
+  try { process.kill(pidNum, 'SIGKILL'); } catch (e) { return !!(e && e.code === 'ESRCH'); }
+
+  deadline = Date.now() + killWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (!profileLock.isPidAlive(pidNum)) return true;
+  }
+
+  return false;
+}
 
 /**
  * Chrome process lifecycle + profile management. Reads and writes session
@@ -28,6 +87,13 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
   // Read-once derived constants from the per-session host-override.
   const CHROME_DEBUG_HOST = state.hostOverride.getHost();
   const CHROME_DEBUG_PORT = state.hostOverride.getPort();
+
+  // Lifetime policy for Chrome after this MCP exits. Parsed once per session;
+  // tests may inject state.chromeLifetime directly.
+  const lifetime = state.chromeLifetime || parseLifetime(process.env.CHROME_WS_LIFETIME);
+  state.chromeLifetime = lifetime;
+
+  installSignalHandlers();
 
   // Per-MCP-instance lock on the profile name. Acquired lazily on the first
   // startChrome that uses the default-derived profile. Released by the exit
@@ -74,9 +140,208 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       }
     };
     process.on('exit', releaseOnce);
-    process.on('SIGINT', () => { releaseOnce(); process.exit(130); });
-    process.on('SIGTERM', () => { releaseOnce(); process.exit(143); });
   }
+
+  function getProfilesDir() {
+    return path.join(getXdgCacheHome(), 'superpowers', 'browser-profiles');
+  }
+
+  function getMetaMtimeMs(profileName) {
+    try {
+      return statSync(getProfileMetaPath(profileName)).mtimeMs;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  // startChrome() runs before every browser action. Refresh lastUsedAt at
+  // most once a minute so idle reaping can distinguish a browser that is
+  // still in use from one abandoned by a dead session.
+  function touchProfileMeta(meta) {
+    const now = Date.now();
+    const interval = metaTouchIntervalMs(lifetime);
+    if (state._lastMetaTouch && now - state._lastMetaTouch < interval) return;
+    state._lastMetaTouch = now;
+    try {
+      writeProfileMeta(state.chromeProfileName, {
+        ...meta,
+        lastUsedAt: new Date(now).toISOString(),
+      });
+    } catch (_e) {
+      // Best effort — a read-only cache dir must not break browser actions.
+    }
+  }
+
+  // The policy that governs a profile's Chrome is the one recorded when it
+  // was launched, not the policy of whichever MCP happens to be sweeping.
+  // Legacy metas without a lifetime fall back to the current session's.
+  function metaLifetime(meta) {
+    const recorded = meta && meta.lifetime;
+    const mode = ['session', 'idle', 'persistent'].includes(recorded)
+      ? recorded
+      : lifetime.mode;
+    const idleMs = meta && Number.isFinite(meta.idleMs) ? meta.idleMs : lifetime.idleMs;
+    return { mode, idleMs };
+  }
+
+  function readProfileMetaEntry(profileName) {
+    const metaPath = getProfileMetaPath(profileName);
+    let meta;
+    try {
+      if (!lstatSync(metaPath).isFile()) return null;
+      meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    } catch (_e) {
+      return null;
+    }
+    let mtimeMs = null;
+    try { mtimeMs = statSync(metaPath).mtimeMs; } catch (_e) { /* keep null */ }
+    return { profileName, meta, mtimeMs };
+  }
+
+  // Clear meta only if it still matches the snapshot we acted on. A different
+  // MCP may have refreshed or replaced it while we were killing Chrome.
+  function clearMetaIfUnchanged(entry) {
+    if (!entry) return false;
+    const current = readProfileMetaEntry(entry.profileName);
+    if (current) {
+      const same = current.mtimeMs === entry.mtimeMs &&
+        JSON.stringify(current.meta) === JSON.stringify(entry.meta);
+      if (!same) return false;
+    }
+    clearProfileMeta(entry.profileName);
+    return true;
+  }
+
+  // Fail closed: an existing but unreadable/corrupt lock is treated as held.
+  function isProfileLocked(profileName) {
+    const lockPath = profileLock.getProfileLockPath(profileName);
+    let stat;
+    try { stat = lstatSync(lockPath); }
+    catch (e) { return !(e && e.code === 'ENOENT'); }
+    if (!stat.isFile()) return true; // FIFO/symlink: fail closed
+    let raw;
+    try { raw = readFileSync(lockPath, 'utf8'); } catch (_e) { return true; }
+    let lock;
+    try { lock = JSON.parse(raw); } catch (_e) { return true; }
+    const lockPid = Number(lock && lock.pid);
+    if (!Number.isInteger(lockPid) || lockPid <= 0) return true;
+    return profileLock.isPidAlive(lockPid);
+  }
+
+  // Clear a stale meta only when its recorded process is gone AND nothing is
+  // listening on its port. If lsof is unavailable the port check is null, so
+  // this reduces to "recorded pid is dead".
+  function clearStaleMetaIfChromeGone(entry) {
+    const pid = Number(entry.meta && entry.meta.pid);
+    const pidAlive = Number.isInteger(pid) && pid > 0 && profileLock.isPidAlive(pid);
+    const port = Number(entry.meta && entry.meta.port);
+    const listener = Number.isInteger(port) && port > 0 ? findPidOnPort(port) : null;
+    if (!pidAlive && listener === null) {
+      clearMetaIfUnchanged(entry);
+    }
+  }
+
+  let lastReapAt = 0;
+  async function reapIdleChromes() {
+    const sessionMode = lifetime.mode === 'session';
+    if (!sessionMode && lifetime.mode !== 'idle') return;
+    const now = Date.now();
+    if (now - lastReapAt < 5 * 60_000) return;
+    lastReapAt = now;
+
+    const dir = getProfilesDir();
+    let files;
+    try { files = readdirSync(dir); } catch (_e) { return; }
+
+    for (const file of files) {
+      if (!file.endsWith('.meta.json')) continue;
+      const profileName = file.slice(0, -'.meta.json'.length);
+      if (!PROFILE_NAME_RE.test(profileName)) continue;
+      if (profileName === state.chromeProfileName) continue;
+
+      const entry = readProfileMetaEntry(profileName);
+      if (!entry) continue;
+      const entryPolicy = metaLifetime(entry.meta);
+      if (entryPolicy.mode === 'persistent') continue;
+      if (entryPolicy.mode === 'idle' &&
+          !isIdleExpired(entry.meta, Date.now(), entryPolicy.idleMs, entry.mtimeMs)) continue;
+      if (isProfileLocked(profileName)) continue;
+
+      // Re-read immediately before acting: another MCP may have locked or
+      // refreshed this profile since the scan.
+      const current = readProfileMetaEntry(profileName);
+      if (!current) continue;
+      const currentPolicy = metaLifetime(current.meta);
+      if (currentPolicy.mode === 'persistent') continue;
+      if (currentPolicy.mode === 'idle' &&
+          !isIdleExpired(current.meta, Date.now(), currentPolicy.idleMs, current.mtimeMs)) continue;
+      if (isProfileLocked(profileName)) continue;
+
+      // Identity gate: only a verified managed Chrome for this exact profile
+      // may be signaled. Stale meta ports are often reused by unrelated
+      // processes, and a human's own browser must never be touched.
+      const identity = resolveProfileChrome(profileName, {
+        hintPid: current.meta && current.meta.pid,
+        hintPort: current.meta && current.meta.port,
+      });
+      if (identity === PROCESS_INSPECTION_FAILED) continue;
+      if (!identity) {
+        clearStaleMetaIfChromeGone(current);
+        continue;
+      }
+
+      // Identity resolution shells out to ps/lsof. Re-check the lock once more
+      // so a profile claimed during that window is not killed.
+      if (isProfileLocked(profileName)) continue;
+
+      const killed = await terminatePid(identity.pid, { termWaitMs: 1000, killWaitMs: 500 });
+      if (!killed) {
+        console.error(`Idle Chrome did not exit after SIGKILL (profile: ${profileName}, pid: ${identity.pid})`);
+        continue;
+      }
+      if (clearMetaIfUnchanged(current)) {
+        const kind = currentPolicy.mode === 'session' ? 'orphaned' : 'idle';
+        console.error(`Reaped ${kind} Chrome (profile: ${profileName}, pid: ${identity.pid}, port: ${identity.port})`);
+      }
+    }
+
+    // Session-mode orphans that died before writing meta.json are invisible
+    // to the meta scan. Look for managed Chromes with no meta and no live
+    // lock. Idle/persistent callers do not reap these: their age is unknown.
+    if (sessionMode) {
+      for (const chrome of listManagedChromes()) {
+        if (chrome.profileName === state.chromeProfileName) continue;
+        if (existsSync(getProfileMetaPath(chrome.profileName))) continue;
+        if (isProfileLocked(chrome.profileName)) continue;
+        if (isProfileLocked(chrome.profileName)) continue;
+        const killed = await terminatePid(chrome.pid, { termWaitMs: 1000, killWaitMs: 500 });
+        if (killed) {
+          console.error(`Reaped orphaned Chrome (profile: ${chrome.profileName}, pid: ${chrome.pid}, port: ${chrome.port})`);
+        }
+      }
+    }
+  }
+
+  let shutdownPromise = null;
+  function shutdownChrome() {
+    if (!shutdownPromise) {
+      shutdownPromise = (async () => {
+        if (lifetime.mode !== 'session') return;
+        // Only kill Chrome this MCP actually started. A reconnected or
+        // explicitly shared Chrome may belong to a human or another MCP.
+        if (!state.chromeOwned) return;
+        if (!state.chromeProcess && !state.chromeEverActive) return;
+        // A wedged Chrome must not hold the MCP's exit open forever.
+        await Promise.race([
+          killChrome().catch(() => {}),
+          new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
+      })();
+    }
+    return shutdownPromise;
+  }
+
+  activeShutdowns.add(shutdownChrome);
 
   async function startChrome(headless = null, profileName = null, port = null) {
     if (headless !== null) {
@@ -91,31 +356,130 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     // is contended; respects explicit profile choice.
     ensureProfileLock();
 
+    // Reap browsers abandoned by earlier sessions before doing anything else.
+    await reapIdleChromes();
+
     // --- Step 1: Reuse an already-running Chrome on this profile ---
     // Enables reconnection after MCP restart while Chrome is still alive.
     if (!port) {
       const meta = readProfileMeta(state.chromeProfileName);
       if (meta && meta.port) {
-        if (await isPortAlive(CHROME_DEBUG_HOST, meta.port, meta.pid)) {
-          state.activePort = meta.port;
-          console.error(`Reconnected to existing Chrome (port: ${meta.port}, PID: ${meta.pid}, profile: ${state.chromeProfileName})`);
-          return false; // reconnected — no new Chrome spawned
+        const metaEntry = {
+          profileName: state.chromeProfileName,
+          meta,
+          mtimeMs: getMetaMtimeMs(state.chromeProfileName),
+        };
+        const identity = resolveProfileChrome(state.chromeProfileName, {
+          hintPid: meta.pid,
+          hintPort: meta.port,
+        });
+
+        if (identity === PROCESS_INSPECTION_FAILED) {
+          throw new Error(
+            'Could not inspect processes to verify the existing Chrome; ' +
+            'refusing to spawn a duplicate. Check that ps/wmic is available.'
+          );
         }
-        // Stale meta.json — Chrome died without cleanup
-        clearProfileMeta(state.chromeProfileName);
+
+        if (identity) {
+          const alive = await isPortAlive(CHROME_DEBUG_HOST, identity.port);
+          if (alive) {
+            const idleExpired = lifetime.mode === 'idle' && isIdleExpired(
+              meta, Date.now(), lifetime.idleMs, metaEntry.mtimeMs
+            );
+            // In session mode, a Chrome on a profile we hold the lock for but
+            // did not start is an orphan from a dead MCP. Replace it rather
+            // than adopting a previous session's browser.
+            const metaPolicy = metaLifetime(meta);
+            const sessionOrphan = lifetime.mode === 'session' &&
+              metaPolicy.mode === 'session' &&
+              !state.chromeOwned &&
+              !!state._profileLockPath;
+            if (!idleExpired && !sessionOrphan) {
+              state.activePort = identity.port;
+              state.chromeEverActive = true;
+              touchProfileMeta({ ...meta, port: identity.port, pid: identity.pid });
+              console.error(`Reconnected to existing Chrome (port: ${identity.port}, PID: ${identity.pid}, profile: ${state.chromeProfileName})`);
+              return false; // reconnected — no new Chrome spawned
+            }
+
+            // Terminate the verified managed browser and fall through to a
+            // fresh spawn. If an idle Chrome will not die, reconnect instead
+            // of spawning a second one; a session orphan is an error because
+            // silently adopting a dead session's browser is worse.
+            const killed = await terminatePid(identity.pid);
+            if (!killed) {
+              if (sessionOrphan) {
+                throw new Error(`Orphaned Chrome (pid ${identity.pid}) could not be terminated`);
+              }
+              state.activePort = identity.port;
+              state.chromeEverActive = true;
+              touchProfileMeta(meta);
+              console.error(`Idle Chrome (pid ${identity.pid}) did not exit; reconnecting instead of replacing it`);
+              return false;
+            }
+            clearMetaIfUnchanged(metaEntry);
+            state.chromeProcess = null;
+          } else {
+            // Managed process exists but CDP is not answering. Terminate it so
+            // the respawn below does not race a wedged instance for the profile.
+            const killed = await terminatePid(identity.pid);
+            if (!killed) {
+              throw new Error(`Chrome (pid ${identity.pid}) is not responding and could not be terminated`);
+            }
+            clearMetaIfUnchanged(metaEntry);
+            state.chromeProcess = null;
+          }
+        } else {
+          // meta.json points at something that is not our managed Chrome
+          // (stale port reuse, a human's browser, or a dead entry). Never
+          // signal it; just drop the stale record.
+          clearMetaIfUnchanged(metaEntry);
+        }
       }
 
       // --- Step 1.5: Adopt an orphan Chrome that holds our profile lock ---
-      // If a previous MCP session exited without cleanup, there may be a Chrome
-      // still running with our profile. Detect via process inspection: filter ps for
-      // chrome processes with --user-data-dir=<our profile dir> and --remote-debugging-port=N.
-      const orphanInfo = await Promise.resolve().then(() => findOrphanChromeForProfile(state.chromeProfileName));
+      // A previous MCP session may have exited without cleanup. Resolve by
+      // exact profile identity; never adopt whatever happens to hold a port.
+      const orphanInfo = resolveProfileChrome(state.chromeProfileName);
+      if (orphanInfo === PROCESS_INSPECTION_FAILED) {
+        throw new Error(
+          'Could not inspect processes to look for an existing Chrome; ' +
+          'refusing to spawn a duplicate. Check that ps/wmic is available.'
+        );
+      }
       if (orphanInfo && await isPortAlive(CHROME_DEBUG_HOST, orphanInfo.port, orphanInfo.pid)) {
-        state.activePort = orphanInfo.port;
-        // Persist meta.json so subsequent runs hit Step 1 directly.
-        writeProfileMeta(state.chromeProfileName, { port: orphanInfo.port, pid: orphanInfo.pid });
-        console.error(`Adopted orphan Chrome (port: ${orphanInfo.port}, PID: ${orphanInfo.pid}, profile: ${state.chromeProfileName})`);
-        return false; // adopted — no new Chrome spawned
+        const metaPolicy = metaLifetime(readProfileMeta(state.chromeProfileName));
+        const sessionOrphan = lifetime.mode === 'session' &&
+          metaPolicy.mode === 'session' &&
+          !state.chromeOwned &&
+          !!state._profileLockPath;
+        if (sessionOrphan) {
+          const killed = await terminatePid(orphanInfo.pid);
+          if (!killed) {
+            throw new Error(`Orphaned Chrome (pid ${orphanInfo.pid}) could not be terminated`);
+          }
+          // Fall through to a fresh spawn; Step 5 overwrites any stale meta.
+        } else {
+          state.activePort = orphanInfo.port;
+          state.chromeEverActive = true;
+          state.chromeOwned = !!state._profileLockPath;
+          // Persist meta.json so subsequent runs hit Step 1 directly. Include
+          // timestamps so the idle reaper can age this browser later.
+          const now = new Date().toISOString();
+writeProfileMeta(state.chromeProfileName, {
+          port: orphanInfo.port,
+          pid: orphanInfo.pid,
+          profileName: state.chromeProfileName,
+          userDataDir: getChromeProfileDir(state.chromeProfileName),
+          startedAt: now,
+          lastUsedAt: now,
+          lifetime: lifetime.mode,
+          idleMs: lifetime.idleMs,
+        });
+          console.error(`Adopted orphan Chrome (port: ${orphanInfo.port}, PID: ${orphanInfo.pid}, profile: ${state.chromeProfileName})`);
+          return false; // adopted — no new Chrome spawned
+        }
       }
     }
 
@@ -191,14 +555,22 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       chromeHeadless: state.chromeHeadless,
     });
 
+    // Session lifetime wants Chrome in the MCP's process group so group-directed
+    // teardown reaches it; shutdownChrome kills it explicitly too. Idle and
+    // persistent lifetimes must survive MCP exit for reconnect, so Chrome gets
+    // its own process group (and stdio is ignored + unref'd below).
     const proc = spawn(chromePath, args, {
-      detached: true,
+      detached: lifetime.mode !== 'session',
       stdio: 'ignore'
     });
 
     proc.unref();
     state.chromeProcess = proc;
     state.activePort = chosenPort;
+    // Mark ownership before the readiness wait so a shutdown during startup
+    // still reaps the Chrome we just spawned.
+    state.chromeEverActive = true;
+    state.chromeOwned = true;
 
     // Clear the handle if Chrome exits on its own after launch.
     proc.on('exit', () => {
@@ -216,6 +588,8 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       spawnError = err;
       if (state.chromeProcess === proc) {
         state.chromeProcess = null;
+        state.chromeEverActive = false;
+        state.chromeOwned = false;
       }
     });
 
@@ -239,13 +613,17 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     }
 
     // --- Step 5: Persist port assignment in meta.json ---
+    const startedAt = new Date().toISOString();
     writeProfileMeta(state.chromeProfileName, {
       port: chosenPort,
       pid: proc.pid,
       headless: state.chromeHeadless,
       profileName: state.chromeProfileName,
       userDataDir: state.chromeUserDataDir,
-      startedAt: new Date().toISOString()
+      startedAt,
+      lastUsedAt: startedAt,
+      lifetime: lifetime.mode,
+      idleMs: lifetime.idleMs
     });
 
     const mode = state.chromeHeadless ? 'headless' : 'headed';
@@ -265,49 +643,87 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
   async function killChrome() {
     await closeBridge();
     let pidToKill = null;
+    let metaEntry = null;
 
     if (state.chromeProcess && state.chromeProcess.pid) {
-      pidToKill = state.chromeProcess.pid;
-    } else if (state.activePort) {
-      // We didn't launch this Chrome (or already dropped the handle), but we
-      // know the port. Kill whoever holds it so showBrowser/hideBrowser can
-      // restart cleanly in the target mode.
-      pidToKill = findPidOnPort(state.activePort);
+      // We spawned it. Trust the handle unless it was explicitly marked as
+      // not ours (reconnect/adopt paths never set chromeProcess).
+      if (state.chromeOwned !== false) {
+        pidToKill = state.chromeProcess.pid;
+      } else {
+        state.chromeProcess = null;
+      }
+    } else {
+      // Reconnected/adopted/shared: resolve the managed Chrome by exact
+      // profile identity. Never signal whatever happens to hold the port.
+      const meta = readProfileMeta(state.chromeProfileName);
+      const identity = resolveProfileChrome(state.chromeProfileName, {
+        hintPid: meta && meta.pid,
+        hintPort: state.activePort || (meta && meta.port),
+      });
+      if (identity === PROCESS_INSPECTION_FAILED) {
+        state.resetBridge?.();
+        throw new Error(
+          'Could not inspect processes to identify the managed Chrome; ' +
+          'refusing to kill anything. Check that ps/wmic is available.'
+        );
+      }
+      if (identity) {
+        pidToKill = identity.pid;
+        if (meta) {
+          metaEntry = {
+            profileName: state.chromeProfileName,
+            meta,
+            mtimeMs: getMetaMtimeMs(state.chromeProfileName),
+          };
+        }
+      }
     }
 
     if (pidToKill === null) {
-      // Nothing to kill. Still clear meta.json so other sessions don't
-      // think there's a Chrome here.
+      // Nothing managed to kill. Clear stale meta so other sessions don't
+      // think there's a Chrome here, but never touch an unmanaged process.
       clearProfileMeta(state.chromeProfileName);
       state.chromeProcess = null;
       state.activePort = CHROME_DEBUG_PORT;
+      state.chromeEverActive = false;
+      state.chromeOwned = false;
       state.resetBridge?.();
-      return;
+      return true;
     }
 
+    let killed = false;
     try {
-      // Try graceful shutdown via CDP first.
-      try {
-        await chromeHttp('/json/close', 'GET');
-        await new Promise(resolve => setTimeout(resolve, 500));
-      } catch (_e) {
-        // Ignore — Chrome might already be dead.
-      }
-
-      try {
-        process.kill(pidToKill, 'SIGTERM');
-        await new Promise(resolve => setTimeout(resolve, 500));
-      } catch (_e) {
-        // Process might already be dead.
+      // Try graceful shutdown via CDP first, but bound it: a wedged endpoint
+      // must not consume the whole shutdown budget before SIGTERM.
+      await Promise.race([
+        Promise.resolve().then(() => chromeHttp('/json/close', 'GET')).catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 300)),
+      ]);
+      killed = await terminatePid(pidToKill, { termWaitMs: 1000, killWaitMs: 500 });
+      if (!killed) {
+        console.error(`Chrome (pid ${pidToKill}) did not exit after SIGKILL`);
       }
     } catch (e) {
       console.error(`Error killing Chrome: ${e.message}`);
     }
 
-    clearProfileMeta(state.chromeProfileName);
+    if (killed || !isProcessForProfile(pidToKill, getChromeProfileDir(state.chromeProfileName))) {
+      if (metaEntry) clearMetaIfUnchanged(metaEntry);
+      else clearProfileMeta(state.chromeProfileName);
+      state.chromeProcess = null;
+      state.activePort = CHROME_DEBUG_PORT;
+      state.chromeEverActive = false;
+      state.chromeOwned = false;
+      state.resetBridge?.();
+      return true;
+    }
+
+    // Still alive and still our Chrome: keep meta so the next session can
+    // retry or reconnect instead of leaking an untracked browser.
     state.chromeProcess = null;
-    state.activePort = CHROME_DEBUG_PORT;
     state.resetBridge?.();
+    throw new Error(`Chrome (pid ${pidToKill}) did not exit`);
   }
 
   // Switch headless/headed by killing and restarting Chrome on the same port,
@@ -458,7 +874,9 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
     getActivePort,
     getProfileName,
     setProfileName,
+    shutdownChrome,
+    reapIdleChromes,
   };
 }
 
-module.exports = { attachChromeProcess };
+module.exports = { attachChromeProcess, terminatePid, shutdownAllSessions };
