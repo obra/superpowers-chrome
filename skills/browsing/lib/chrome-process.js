@@ -341,7 +341,12 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
             const idleExpired = lifetime.mode === 'idle' && isIdleExpired(
               meta, Date.now(), lifetime.idleMs, metaEntry.mtimeMs
             );
-            if (!idleExpired) {
+            // In session mode, a Chrome on a profile we hold the lock for but
+            // did not start is an orphan from a dead MCP. Replace it rather
+            // than adopting a previous session's browser.
+            const sessionOrphan = lifetime.mode === 'session' &&
+              !state.chromeOwned && !!state._profileLockPath;
+            if (!idleExpired && !sessionOrphan) {
               state.activePort = identity.port;
               state.chromeEverActive = true;
               touchProfileMeta({ ...meta, port: identity.port, pid: identity.pid });
@@ -349,11 +354,15 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
               return false; // reconnected — no new Chrome spawned
             }
 
-            // Idle too long. Terminate the verified managed browser and fall
-            // through to a fresh spawn. If it will not die, reconnect instead
-            // of spawning a second Chrome on the same profile.
+            // Terminate the verified managed browser and fall through to a
+            // fresh spawn. If an idle Chrome will not die, reconnect instead
+            // of spawning a second one; a session orphan is an error because
+            // silently adopting a dead session's browser is worse.
             const killed = await terminatePid(identity.pid);
             if (!killed) {
+              if (sessionOrphan) {
+                throw new Error(`Orphaned Chrome (pid ${identity.pid}) could not be terminated`);
+              }
               state.activePort = identity.port;
               state.chromeEverActive = true;
               touchProfileMeta(meta);
@@ -385,21 +394,33 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
       // exact profile identity; never adopt whatever happens to hold a port.
       const orphanInfo = resolveProfileChrome(state.chromeProfileName);
       if (orphanInfo && await isPortAlive(CHROME_DEBUG_HOST, orphanInfo.port, orphanInfo.pid)) {
-        state.activePort = orphanInfo.port;
-        state.chromeEverActive = true;
-        // Persist meta.json so subsequent runs hit Step 1 directly. Include
-        // timestamps so the idle reaper can age this browser later.
-        const now = new Date().toISOString();
-        writeProfileMeta(state.chromeProfileName, {
-          port: orphanInfo.port,
-          pid: orphanInfo.pid,
-          profileName: state.chromeProfileName,
-          userDataDir: getChromeProfileDir(state.chromeProfileName),
-          startedAt: now,
-          lastUsedAt: now,
-        });
-        console.error(`Adopted orphan Chrome (port: ${orphanInfo.port}, PID: ${orphanInfo.pid}, profile: ${state.chromeProfileName})`);
-        return false; // adopted — no new Chrome spawned
+        const sessionOrphan = lifetime.mode === 'session' &&
+          !state.chromeOwned &&
+          !!state._profileLockPath;
+        if (sessionOrphan) {
+          const killed = await terminatePid(orphanInfo.pid);
+          if (!killed) {
+            throw new Error(`Orphaned Chrome (pid ${orphanInfo.pid}) could not be terminated`);
+          }
+          // Fall through to a fresh spawn; Step 5 overwrites any stale meta.
+        } else {
+          state.activePort = orphanInfo.port;
+          state.chromeEverActive = true;
+          state.chromeOwned = !!state._profileLockPath;
+          // Persist meta.json so subsequent runs hit Step 1 directly. Include
+          // timestamps so the idle reaper can age this browser later.
+          const now = new Date().toISOString();
+          writeProfileMeta(state.chromeProfileName, {
+            port: orphanInfo.port,
+            pid: orphanInfo.pid,
+            profileName: state.chromeProfileName,
+            userDataDir: getChromeProfileDir(state.chromeProfileName),
+            startedAt: now,
+            lastUsedAt: now,
+          });
+          console.error(`Adopted orphan Chrome (port: ${orphanInfo.port}, PID: ${orphanInfo.pid}, profile: ${state.chromeProfileName})`);
+          return false; // adopted — no new Chrome spawned
+        }
       }
     }
 

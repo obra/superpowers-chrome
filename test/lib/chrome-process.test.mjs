@@ -1073,6 +1073,65 @@ describe('chrome-process: lifetime policy', () => {
     });
   });
 
+  it('session mode replaces an orphaned Chrome on its own profile', async (t) => {
+    setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    const kills = mockKill(t);
+    const freshMeta = {
+      port: 9222,
+      pid: 1234,
+      startedAt: new Date().toISOString(),
+    };
+    await withFakeChrome(async ({ fresh, spawnCalls }) => {
+      const state = makeState({ chromeOwned: false });
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      const spawned = await startChrome(true, null, null);
+      assert.equal(spawned, true, 'session orphan should be replaced, not adopted');
+      assert.ok(kills.some(k => k.pid === 4321 && k.signal === 'SIGTERM'));
+      assert.equal(spawnCalls.length, 1);
+    }, {
+      helpers: {
+        readProfileMeta: () => freshMeta,
+        writeProfileMeta: () => {},
+        clearProfileMeta: () => {},
+        isPortAlive: async () => true,
+        resolveProfileChrome: (_name, opts) => (
+          opts && opts.hintPid ? { pid: 4321, port: 9222 } : null
+        ),
+      },
+    });
+  });
+
+  it('session mode reconnects to a Chrome this session spawned', async (t) => {
+    setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    const kills = mockKill(t);
+    const freshMeta = {
+      port: 9222,
+      pid: 1234,
+      startedAt: new Date().toISOString(),
+    };
+    await withFakeChrome(async ({ fresh, spawnCalls }) => {
+      const state = makeState({ chromeOwned: true });
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      const spawned = await startChrome(true, null, null);
+      assert.equal(spawned, false);
+      assert.equal(spawnCalls.length, 0);
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    }, {
+      helpers: {
+        readProfileMeta: () => freshMeta,
+        writeProfileMeta: () => {},
+        isPortAlive: async () => true,
+        resolveProfileChrome: () => ({ pid: 1234, port: 9222 }),
+      },
+    });
+  });
+
   it('fresh Chrome on our own profile is reconnected, not killed', async (t) => {
     setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
     setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
