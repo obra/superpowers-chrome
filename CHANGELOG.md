@@ -4,6 +4,8 @@ All notable changes to the superpowers-chrome MCP project.
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-11 - Chrome lifecycle: identity-gated reaping and lifetime policies
+
 ### Chrome lifecycle: idle reaping, exact orphan adoption, shared process group
 
 - **Orphan adoption no longer adopts the wrong process or profile.** `findOrphanChromeForProfile` matched `--user-data-dir` by substring, so `superpowers-chrome` also matched `superpowers-chrome-4`. It also did not skip Linux `--type=renderer`/`zygote`/etc. children, which inherit `--user-data-dir` and `--remote-debugging-port` from the browser. It now requires an exact `--user-data-dir` token, skips typed child processes, and requires the debug-port listener to be that same process when `lsof` is available. Live symptom before the fix: the base profile's `meta.json` pointed at a renderer belonging to `superpowers-chrome-4`, so two MCPs with different profile locks were driving the same Chrome.
