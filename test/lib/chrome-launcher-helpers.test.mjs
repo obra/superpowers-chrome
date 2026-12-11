@@ -14,9 +14,11 @@ const {
   parseOrphanChromeFromPs,
   parseWmicRecords,
   findWmicOrphan,
+  listManagedChromes,
   readProfileMeta,
   writeProfileMeta,
   isPortAlive,
+  PROCESS_INSPECTION_FAILED,
   isProcessForProfile,
   isManagedProfileDir,
   getManagedProfilesRoot,
@@ -123,14 +125,65 @@ describe('meta file hardening', () => {
       const target = path.join(temp, 'target.json');
       fs.writeFileSync(target, '{"port":1111}');
       fs.symlinkSync(target, metaPath);
+      // Pre-plant the old predictable temp path too. The writer must not use it.
+      const predictableTmp = `${metaPath}.${process.pid}.tmp`;
+      fs.symlinkSync(target, predictableTmp);
 
       assert.equal(readProfileMeta(profile), null);
       writeProfileMeta(profile, { port: 2222 });
 
       assert.equal(fs.readFileSync(target, 'utf8'), '{"port":1111}',
-        'write must not follow the symlink');
+        'write must not follow either symlink');
       assert.equal(fs.lstatSync(metaPath).isSymbolicLink(), false);
+      assert.equal(fs.lstatSync(predictableTmp).isSymbolicLink(), true,
+        'predictable temp path must be left untouched');
       assert.deepEqual(readProfileMeta(profile), { port: 2222 });
+    } finally {
+      if (prev === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prev;
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('listManagedChromes', () => {
+  it('returns only marker-launched Chromes with managed profile dirs', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const prev = process.env.XDG_CACHE_HOME;
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'managed-chromes-'));
+    process.env.XDG_CACHE_HOME = temp;
+    try {
+      const root = path.join(temp, 'superpowers', 'browser-profiles');
+      const markedDir = path.join(root, 'marked');
+      const unmarkedDir = path.join(root, 'unmarked');
+      fs.mkdirSync(markedDir, { recursive: true });
+      fs.mkdirSync(unmarkedDir, { recursive: true });
+      const psOutput = [
+        `user 100 0.0 0.1 1 1 ? S 00:00 0:00 /opt/google/chrome/chrome --remote-debugging-port=9301 --user-data-dir=${markedDir} --superpowers-chrome-managed`,
+        `user 101 0.0 0.1 1 1 ? S 00:00 0:00 /opt/google/chrome/chrome --remote-debugging-port=9302 --user-data-dir=${unmarkedDir}`,
+        `user 102 0.0 0.1 1 1 ? S 00:00 0:00 /opt/google/chrome/chrome --type=renderer --user-data-dir=${markedDir} --superpowers-chrome-managed`,
+      ].join('\n');
+
+      const realCp = require('child_process');
+      const origCp = require.cache['child_process'];
+      require.cache['child_process'] = {
+        id: 'child_process', filename: 'child_process', loaded: true,
+        exports: {
+          ...realCp,
+          execSync: () => psOutput,
+          execFileSync: () => { throw new Error('lsof unavailable'); },
+        },
+      };
+      try {
+        assert.deepEqual(listManagedChromes(), [
+          { profileName: 'marked', pid: 100, port: 9301 },
+        ]);
+      } finally {
+        if (origCp) require.cache['child_process'] = origCp;
+        else delete require.cache['child_process'];
+      }
     } finally {
       if (prev === undefined) delete process.env.XDG_CACHE_HOME;
       else process.env.XDG_CACHE_HOME = prev;
@@ -164,6 +217,47 @@ describe('isProcessForProfile', () => {
     } finally {
       child.kill('SIGKILL');
     }
+  });
+});
+
+describe('process inspection failures', () => {
+  function withFakePs(fakeExecFileSync, fn) {
+    const realCp = require('child_process');
+    const origCp = require.cache['child_process'];
+    require.cache['child_process'] = {
+      id: 'child_process', filename: 'child_process', loaded: true,
+      exports: { ...realCp, execFileSync: fakeExecFileSync },
+    };
+    try {
+      return fn();
+    } finally {
+      if (origCp) require.cache['child_process'] = origCp;
+      else delete require.cache['child_process'];
+    }
+  }
+
+  it('isProcessForProfile reports inspection failure when ps is missing', () => {
+    withFakePs(() => {
+      const err = new Error('spawn ps ENOENT');
+      err.code = 'ENOENT';
+      throw err;
+    }, () => {
+      assert.equal(
+        isProcessForProfile(1234, '/tmp/profile'),
+        PROCESS_INSPECTION_FAILED
+      );
+    });
+  });
+
+  it('isProcessForProfile reports false when ps says the PID is gone', () => {
+    withFakePs(() => {
+      const err = new Error('ps exited 1');
+      err.status = 1;
+      err.stdout = '';
+      throw err;
+    }, () => {
+      assert.equal(isProcessForProfile(1234, '/tmp/profile'), false);
+    });
   });
 });
 
@@ -305,6 +399,15 @@ describe('chrome-launcher-helpers', () => {
     assert.ok(args.includes('--remote-debugging-port=9333'));
     assert.ok(args.includes('--user-data-dir=/tmp/profile'));
     assert.ok(!args.includes('--headless=new'));
+  });
+
+  it('buildChromeArgs marks Chrome as managed by superpowers-chrome', () => {
+    const args = buildChromeArgs({
+      chosenPort: 9333,
+      chromeUserDataDir: '/tmp/profile',
+      chromeHeadless: true
+    });
+    assert.ok(args.includes('--superpowers-chrome-managed'));
   });
 
   it('buildChromeArgs adds --headless=new when chromeHeadless is true', () => {

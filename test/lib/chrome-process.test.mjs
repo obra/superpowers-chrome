@@ -20,6 +20,7 @@ process.setMaxListeners(0);
 
 const require = createRequire(import.meta.url);
 const { attachChromeProcess } = require('../../skills/browsing/lib/chrome-process.js');
+const { PROCESS_INSPECTION_FAILED } = require('../../skills/browsing/lib/chrome-launcher-helpers.js');
 
 function setup() {
   const state = {
@@ -902,9 +903,13 @@ describe('chrome-process: lifetime policy', () => {
   }
 
   async function withFakeChrome(testFn, { helpers = {} } = {}) {
-    const realHelpers = require(HELPERS_PATH);
+    // Load a fresh copy of the real helpers, not whatever a previous test may
+    // have left in the cache, so sentinel identities and defaults stay real.
     const origHelpers = require.cache[HELPERS_PATH];
+    delete require.cache[HELPERS_PATH];
+    const realHelpers = require(HELPERS_PATH);
     const origCp = require.cache['child_process'];
+    const realCp = require('child_process');
     const fakeHelpers = {
       ...realHelpers,
       findOrphanChromeForProfile: () => null,
@@ -925,7 +930,7 @@ describe('chrome-process: lifetime policy', () => {
     };
     require.cache['child_process'] = {
       id: 'child_process', filename: 'child_process', loaded: true,
-      exports: { spawn: fakeSpawn },
+      exports: { ...realCp, spawn: fakeSpawn },
     };
 
     delete require.cache[CHROME_PROCESS_PATH];
@@ -1560,6 +1565,23 @@ describe('chrome-process: lifetime policy', () => {
       });
       await shutdownChrome();
       assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    }, {
+      helpers: {
+        resolveProfileChrome: () => ({ pid: 4321, port: 9222 }),
+      },
+    });
+  });
+
+  it('killChrome does not signal a chromeProcess handle marked as not owned', async (t) => {
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh }) => {
+      const state = makeState({ chromeProcess: { pid: 1234 }, chromeOwned: false });
+      const { killChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await killChrome();
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+      assert.equal(state.chromeProcess, null);
     });
   });
 
@@ -1586,6 +1608,441 @@ describe('chrome-process: lifetime policy', () => {
       });
       await shutdownChrome();
       assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    });
+  });
+
+  it('leaves meta in place when an idle Chrome refuses to die', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const metaPath = path.join(profilesDir, 'reap-stubborn.meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ port: 9231, pid: 2008, startedAt: old }));
+
+    const signals = [];
+    const origKill = process.kill;
+    process.kill = (pid, signal) => { signals.push({ pid, signal }); };
+    t.after(() => { process.kill = origKill; });
+
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.ok(signals.some(k => k.pid === 3008 && k.signal === 'SIGKILL'),
+        'a Chrome that ignores SIGTERM must be escalated to SIGKILL');
+      assert.equal(fs.existsSync(metaPath), true,
+        'meta must survive so the next sweep can retry');
+    }, {
+      helpers: {
+        resolveProfileChrome: () => ({ pid: 3008, port: 9231 }),
+      },
+    });
+  });
+
+  it('adopts an orphan found by full scan and marks ownership', async (t) => {
+    setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    await withFakeChrome(async ({ fresh, spawnCalls }) => {
+      const state = makeState({ chromeOwned: false });
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      const spawned = await startChrome(true, null, null);
+      assert.equal(spawned, false);
+      assert.equal(state.chromeOwned, true);
+      assert.equal(spawnCalls.length, 0);
+    }, {
+      helpers: {
+        readProfileMeta: () => null,
+        writeProfileMeta: () => {},
+        isPortAlive: async () => true,
+        resolveProfileChrome: (_name, opts) => (
+          opts && opts.hintPid ? null : { pid: 4321, port: 9222 }
+        ),
+      },
+    });
+  });
+
+  it('session mode replaces an orphan found by full scan', async (t) => {
+    setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh, spawnCalls }) => {
+      const state = makeState({ chromeOwned: false });
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      const spawned = await startChrome(true, null, null);
+      assert.equal(spawned, true);
+      assert.ok(kills.some(k => k.pid === 4321 && k.signal === 'SIGTERM'));
+      assert.equal(spawnCalls.length, 1);
+    }, {
+      helpers: {
+        readProfileMeta: () => null,
+        writeProfileMeta: () => {},
+        clearProfileMeta: () => {},
+        isPortAlive: async () => true,
+        resolveProfileChrome: (_name, opts) => (
+          opts && opts.hintPid ? null : { pid: 4321, port: 9222 }
+        ),
+      },
+    });
+  });
+
+  it('explicit profile sharing reconnects instead of killing the shared Chrome', async (t) => {
+    const { spawn } = require('child_process');
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-share-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profileLock = require('../../skills/browsing/lib/profile-lock.js');
+    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' });
+    t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+    const lockPath = profileLock.getProfileLockPath('shared-test');
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: holder.pid, mcpPid: holder.pid, startedAt: new Date().toISOString(), version: 1 }));
+
+    const origKill = process.kill;
+    const kills = [];
+    process.kill = (pid, signal) => {
+      if (signal === 0) return origKill(pid, signal);
+      kills.push({ pid, signal });
+    };
+    t.after(() => { process.kill = origKill; });
+
+    await withFakeChrome(async ({ fresh }) => {
+      const state = makeState({
+        chromeProfileName: 'shared-test',
+        chromeOwned: false,
+        _profileExplicit: true,
+        _profileLockPath: null,
+      });
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      const spawned = await startChrome(true, null, null);
+      assert.equal(spawned, false, 'shared Chrome should be reconnected');
+      assert.equal(state._profileLockPath, null, 'live holder keeps the lock');
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    }, {
+      helpers: {
+        readProfileMeta: () => ({ port: 9222, pid: 1234, startedAt: new Date().toISOString() }),
+        writeProfileMeta: () => {},
+        isPortAlive: async () => true,
+        resolveProfileChrome: () => ({ pid: 1234, port: 9222 }),
+      },
+    });
+  });
+
+  it('clears stale meta when the recorded Chrome is gone and the port is free', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const metaPath = path.join(profilesDir, 'stale-gone.meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ port: 9232, pid: 999999, startedAt: old }));
+
+    const origKill = process.kill;
+    process.kill = (_pid, signal) => {
+      if (signal === 0) {
+        const err = new Error('ESRCH'); err.code = 'ESRCH'; throw err;
+      }
+    };
+    t.after(() => { process.kill = origKill; });
+
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.equal(fs.existsSync(metaPath), false);
+    }, {
+      helpers: {
+        resolveProfileChrome: () => null,
+        findPidOnPort: () => null,
+      },
+    });
+  });
+
+  it('session mode does not reap persistent or unexpired idle profiles', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const fresh = new Date().toISOString();
+    const files = {
+      persist: { port: 9301, pid: 4001, startedAt: old, lifetime: 'persistent' },
+      idlefresh: { port: 9302, pid: 4002, startedAt: fresh, lifetime: 'idle', idleMs: 3_600_000 },
+      session: { port: 9303, pid: 4003, startedAt: fresh, lifetime: 'session' },
+      legacy: { port: 9304, pid: 4004, startedAt: old },
+    };
+    for (const [name, meta] of Object.entries(files)) {
+      fs.writeFileSync(path.join(profilesDir, `${name}.meta.json`), JSON.stringify(meta));
+    }
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.deepEqual(
+        kills.filter(k => k.signal === 'SIGTERM').map(k => k.pid).sort(),
+        [4003, 4004]
+      );
+      assert.equal(fs.existsSync(path.join(profilesDir, 'persist.meta.json')), true);
+      assert.equal(fs.existsSync(path.join(profilesDir, 'idlefresh.meta.json')), true);
+      assert.equal(fs.existsSync(path.join(profilesDir, 'session.meta.json')), false);
+      assert.equal(fs.existsSync(path.join(profilesDir, 'legacy.meta.json')), false);
+    }, {
+      helpers: {
+        resolveProfileChrome: (name) => ({
+          persist: { pid: 4001, port: 9301 },
+          idlefresh: { pid: 4002, port: 9302 },
+          session: { pid: 4003, port: 9303 },
+          legacy: { pid: 4004, port: 9304 },
+        }[name] || null),
+      },
+    });
+  });
+
+  it('idle mode leaves a persistent profile alone even when it is old', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const metaPath = path.join(profilesDir, 'persist.meta.json');
+    fs.writeFileSync(metaPath,
+      JSON.stringify({ port: 9301, pid: 4001, startedAt: old, lifetime: 'persistent' }));
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+      assert.equal(fs.existsSync(metaPath), true);
+    }, {
+      helpers: {
+        resolveProfileChrome: () => ({ pid: 4001, port: 9301 }),
+      },
+    });
+  });
+
+  it('session mode reaps a meta-less managed Chrome with no live lock', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(path.join(profilesDir, 'meta-less'), { recursive: true });
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.deepEqual(kills.filter(k => k.signal === 'SIGTERM').map(k => k.pid), [3010]);
+    }, {
+      helpers: {
+        listManagedChromes: () => [{ profileName: 'meta-less', pid: 3010, port: 9234 }],
+      },
+    });
+  });
+
+  it('idle mode does not reap meta-less Chromes', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(temp, 'superpowers', 'browser-profiles', 'meta-less'), { recursive: true });
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    }, {
+      helpers: {
+        listManagedChromes: () => [{ profileName: 'meta-less', pid: 3010, port: 9234 }],
+      },
+    });
+  });
+
+  it('skips a profile claimed while identity is being resolved', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const metaPath = path.join(profilesDir, 'reap-race.meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ port: 9233, pid: 2009, startedAt: old }));
+
+    const profileLock = require('../../skills/browsing/lib/profile-lock.js');
+    let lockPath = null;
+    t.after(() => { if (lockPath) profileLock.release(lockPath); });
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0,
+        'a profile claimed during identity resolution must not be killed');
+      assert.equal(fs.existsSync(metaPath), true);
+    }, {
+      helpers: {
+        resolveProfileChrome: (name) => {
+          if (!lockPath) lockPath = profileLock.acquire(name);
+          return { pid: 3009, port: 9233 };
+        },
+      },
+    });
+  });
+
+  it('terminatePid returns false when the process cannot be signaled', async () => {
+    await withFakeChrome(async ({ moduleExports }) => {
+      const origKill = process.kill;
+      process.kill = (pid, signal) => {
+        if (signal === 'SIGTERM') {
+          const err = new Error('EPERM'); err.code = 'EPERM'; throw err;
+        }
+        return origKill(pid, signal);
+      };
+      try {
+        const ok = await moduleExports.terminatePid(1234, { termWaitMs: 10, killWaitMs: 10 });
+        assert.equal(ok, false);
+      } finally {
+        process.kill = origKill;
+      }
+    });
+  });
+
+  it('startChrome refuses to spawn when process inspection fails', async (t) => {
+    setEnv(t, 'CHROME_WS_BROWSER', process.execPath);
+    let cleared = false;
+    await withFakeChrome(async ({ fresh, spawnCalls }) => {
+      const state = makeState();
+      const { startChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await assert.rejects(
+        () => startChrome(true, null, null),
+        /could not inspect processes/i
+      );
+      assert.equal(spawnCalls.length, 0);
+      assert.equal(cleared, false);
+    }, {
+      helpers: {
+        readProfileMeta: () => ({ port: 9222, pid: 1234, startedAt: new Date().toISOString() }),
+        clearProfileMeta: () => { cleared = true; },
+        resolveProfileChrome: () => PROCESS_INSPECTION_FAILED,
+      },
+    });
+  });
+
+  it('reaper skips profiles when process inspection fails', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'idle:1h');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    const metaPath = path.join(profilesDir, 'unknown.meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ port: 9235, pid: 2010, startedAt: old }));
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+      assert.equal(fs.existsSync(metaPath), true);
+    }, {
+      helpers: {
+        resolveProfileChrome: () => PROCESS_INSPECTION_FAILED,
+      },
+    });
+  });
+
+  it('killChrome refuses to kill when process inspection fails', async (t) => {
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh }) => {
+      const state = makeState({ chromeProcess: null, activePort: 9222 });
+      const { killChrome } = fresh({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await assert.rejects(() => killChrome(), /could not inspect processes/i);
+      assert.equal(kills.filter(k => k.signal === 'SIGTERM').length, 0);
+    }, {
+      helpers: {
+        resolveProfileChrome: () => PROCESS_INSPECTION_FAILED,
+      },
     });
   });
 });
