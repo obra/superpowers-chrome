@@ -229,7 +229,8 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
 
   let lastReapAt = 0;
   async function reapIdleChromes() {
-    if (lifetime.mode !== 'idle') return;
+    const sessionMode = lifetime.mode === 'session';
+    if (!sessionMode && lifetime.mode !== 'idle') return;
     const now = Date.now();
     if (now - lastReapAt < 5 * 60_000) return;
     lastReapAt = now;
@@ -246,14 +247,16 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
 
       const entry = readProfileMetaEntry(profileName);
       if (!entry) continue;
-      if (!isIdleExpired(entry.meta, Date.now(), lifetime.idleMs, entry.mtimeMs)) continue;
+      // Session lifetime means Chrome must not outlive its MCP: any profile
+      // with no live lock is an orphan, regardless of age.
+      if (!sessionMode && !isIdleExpired(entry.meta, Date.now(), lifetime.idleMs, entry.mtimeMs)) continue;
       if (isProfileLocked(profileName)) continue;
 
       // Re-read immediately before acting: another MCP may have locked or
       // refreshed this profile since the scan.
       const current = readProfileMetaEntry(profileName);
       if (!current) continue;
-      if (!isIdleExpired(current.meta, Date.now(), lifetime.idleMs, current.mtimeMs)) continue;
+      if (!sessionMode && !isIdleExpired(current.meta, Date.now(), lifetime.idleMs, current.mtimeMs)) continue;
       if (isProfileLocked(profileName)) continue;
 
       // Identity gate: only a verified managed Chrome for this exact profile
@@ -274,7 +277,8 @@ function attachChromeProcess({ state, chromeHttp, getTabs, newTab }) {
         continue;
       }
       if (clearMetaIfUnchanged(current)) {
-        console.error(`Reaped idle Chrome (profile: ${profileName}, pid: ${identity.pid}, port: ${identity.port})`);
+        const kind = sessionMode ? 'orphaned' : 'idle';
+        console.error(`Reaped ${kind} Chrome (profile: ${profileName}, pid: ${identity.pid}, port: ${identity.port})`);
       }
     }
   }

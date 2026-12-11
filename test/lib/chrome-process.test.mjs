@@ -1249,6 +1249,38 @@ describe('chrome-process: lifetime policy', () => {
     });
   });
 
+  it('session mode reaps unlocked profiles regardless of idle age', async (t) => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'chrome-reap-test-'));
+    setEnv(t, 'XDG_CACHE_HOME', temp);
+    setEnv(t, 'CHROME_WS_LIFETIME', 'session');
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+
+    const profilesDir = path.join(temp, 'superpowers', 'browser-profiles');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    const fresh = new Date().toISOString();
+    const metaPath = path.join(profilesDir, 'reap-s.meta.json');
+    fs.writeFileSync(metaPath, JSON.stringify({ port: 9230, pid: 2007, startedAt: fresh }));
+
+    const kills = mockKill(t);
+    await withFakeChrome(async ({ fresh: attach }) => {
+      const state = makeState();
+      const api = attach({
+        state, chromeHttp: async () => ({}), getTabs: async () => [], newTab: async () => ({}),
+      });
+      await api.reapIdleChromes();
+      assert.deepEqual(kills.filter(k => k.signal === 'SIGTERM').map(k => k.pid), [3007]);
+      assert.equal(fs.existsSync(metaPath), false,
+        'session-mode orphan should be reaped even when fresh');
+    }, {
+      helpers: {
+        resolveProfileChrome: () => ({ pid: 3007, port: 9230 }),
+      },
+    });
+  });
+
   it('fails closed when a profile lock is corrupt', async (t) => {
     const fs = require('fs');
     const os = require('os');
