@@ -7,6 +7,7 @@ const {
   DEFAULT_LIFETIME,
   parseLifetime,
   metaActivityMs,
+  metaTouchIntervalMs,
   isIdleExpired,
   planIdleReap,
 } = require('../../skills/browsing/lib/chrome-lifetime.js');
@@ -53,6 +54,22 @@ describe('chrome-lifetime: activity and expiry', () => {
     assert.equal(metaActivityMs({}, now - 1234), now - 1234);
     assert.equal(metaActivityMs({}, null), null);
     assert.equal(metaActivityMs(null, null), null);
+  });
+
+  it('metaActivityMs skips a corrupt lastUsedAt and uses startedAt', () => {
+    assert.equal(
+      metaActivityMs({ lastUsedAt: 'not-a-date', startedAt: twoHoursAgo }),
+      now - 7_200_000
+    );
+  });
+
+  it('metaTouchIntervalMs scales below the idle window', () => {
+    assert.equal(metaTouchIntervalMs({ mode: 'idle', idleMs: 3_600_000 }), 60_000);
+    assert.equal(metaTouchIntervalMs({ mode: 'idle', idleMs: 60_000 }), 30_000);
+    assert.equal(metaTouchIntervalMs({ mode: 'idle', idleMs: 1_000 }), 1_000);
+    assert.equal(metaTouchIntervalMs({ mode: 'idle', idleMs: 0 }), 1_000);
+    assert.equal(metaTouchIntervalMs({ mode: 'session', idleMs: 0 }), 60_000);
+    assert.equal(metaTouchIntervalMs({ mode: 'persistent', idleMs: null }), 60_000);
   });
 
   it('isIdleExpired is true only at or past the idle threshold', () => {

@@ -12,6 +12,15 @@ const {
   findPidOnPort,
   findOrphanChromeForProfile,
   parseOrphanChromeFromPs,
+  parseWmicRecords,
+  findWmicOrphan,
+  readProfileMeta,
+  writeProfileMeta,
+  isPortAlive,
+  isProcessForProfile,
+  isManagedProfileDir,
+  getManagedProfilesRoot,
+  resolveProfileChrome,
   isPortFree,
   portFreeFromProbes,
   sandboxDisableNeeded,
@@ -71,17 +80,213 @@ describe('parseOrphanChromeFromPs', () => {
     assert.deepEqual(parseOrphanChromeFromPs(main, macProfile, 'darwin'), { pid: 700, port: 9222 });
   });
 
-  it('parses Windows wmic-style lines and skips typed children', () => {
+  it('parses real multi-line wmic records and skips typed children', () => {
     const winProfile = 'C:\\Users\\jesse\\AppData\\Local\\superpowers\\browser-profiles\\superpowers-chrome';
-    const main = `chrome.exe --remote-debugging-port=9222 --user-data-dir=${winProfile} --no-first-run ProcessId=4321`;
-    assert.deepEqual(parseOrphanChromeFromPs(main, winProfile, 'win32'), { pid: 4321, port: 9222 });
-    const renderer = `chrome.exe --type=renderer --remote-debugging-port=9222 --user-data-dir=${winProfile} ProcessId=4322`;
-    assert.equal(parseOrphanChromeFromPs(renderer, winProfile, 'win32'), null);
+    const mainCommand = `chrome.exe --remote-debugging-port=9222 --user-data-dir=${winProfile} --no-first-run`;
+    const rendererCommand = `chrome.exe --type=renderer --remote-debugging-port=9222 --user-data-dir=${winProfile}`;
+    const output = [
+      '',
+      `CommandLine=${mainCommand}`,
+      'ProcessId=4321',
+      '',
+      `CommandLine=${rendererCommand}`,
+      'ProcessId=4322',
+      '',
+    ].join('\r\n');
+
+    assert.deepEqual(parseWmicRecords(output), [
+      { pid: 4321, commandLine: mainCommand },
+      { pid: 4322, commandLine: rendererCommand },
+    ]);
+    assert.deepEqual(findWmicOrphan(output, winProfile), { pid: 4321, port: 9222 });
+    assert.equal(findWmicOrphan(output, `${winProfile}-4`), null);
   });
 
   it('returns null when no process matches', () => {
     assert.equal(parseOrphanChromeFromPs(linuxMain, '/no/such/profile', 'linux'), null);
     assert.equal(parseOrphanChromeFromPs('', linuxProfile, 'linux'), null);
+  });
+});
+
+describe('meta file hardening', () => {
+  it('ignores a symlinked meta and replaces it on write without touching the target', () => {
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const prev = process.env.XDG_CACHE_HOME;
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'meta-symlink-'));
+    process.env.XDG_CACHE_HOME = temp;
+    try {
+      const profile = 'symlink-test';
+      const metaPath = path.join(temp, 'superpowers', 'browser-profiles', `${profile}.meta.json`);
+      fs.mkdirSync(path.dirname(metaPath), { recursive: true });
+      const target = path.join(temp, 'target.json');
+      fs.writeFileSync(target, '{"port":1111}');
+      fs.symlinkSync(target, metaPath);
+
+      assert.equal(readProfileMeta(profile), null);
+      writeProfileMeta(profile, { port: 2222 });
+
+      assert.equal(fs.readFileSync(target, 'utf8'), '{"port":1111}',
+        'write must not follow the symlink');
+      assert.equal(fs.lstatSync(metaPath).isSymbolicLink(), false);
+      assert.deepEqual(readProfileMeta(profile), { port: 2222 });
+    } finally {
+      if (prev === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prev;
+      fs.rmSync(temp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('isManagedProfileDir', () => {
+  it('accepts profiles inside the managed root only', () => {
+    const root = getManagedProfilesRoot();
+    assert.equal(isManagedProfileDir(`${root}/superpowers-chrome`), true);
+    assert.equal(isManagedProfileDir(`${root}/superpowers-chrome-4`), true);
+    assert.equal(isManagedProfileDir(`${root}-evil/superpowers-chrome`), false);
+    assert.equal(isManagedProfileDir(`${root}/..`), false);
+    assert.equal(isManagedProfileDir('/tmp/elsewhere'), false);
+  });
+});
+
+describe('isProcessForProfile', () => {
+  it('recognizes a real process whose command line carries the exact profile', async () => {
+    const { spawn } = require('child_process');
+    const profileDir = '/tmp/identity-profile-x';
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', '--', `--user-data-dir=${profileDir}`], {
+      stdio: 'ignore',
+    });
+    try {
+      assert.equal(isProcessForProfile(child.pid, profileDir), true);
+      assert.equal(isProcessForProfile(child.pid, '/tmp/identity-profile'), false);
+      assert.equal(isProcessForProfile(process.pid, profileDir), false);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+});
+
+describe('isPortAlive PID binding', () => {
+  it('requires the expected PID to own the port when lsof is available', async () => {
+    const http = require('http');
+    const { spawn } = require('child_process');
+    const server = http.createServer((_req, res) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ Browser: 'Fake/1.0' }));
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' });
+    try {
+      assert.equal(await isPortAlive('127.0.0.1', port, process.pid), true);
+      assert.equal(await isPortAlive('127.0.0.1', port, other.pid), false,
+        'a live PID that does not own the port must not satisfy the check');
+    } finally {
+      other.kill('SIGKILL');
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe('findOrphanChromeForProfile identity', () => {
+  const profileDir = getChromeProfileDir('superpowers-chrome');
+  const main = `jesse 2922814 0.1 0.5 123456 78901 ? Sl Dec07 5:00 /opt/google/chrome/chrome --remote-debugging-port=9222 --user-data-dir=${profileDir} --no-first-run`;
+  const renderer = `jesse 155337 0.0 0.1 123456 78901 ? Sl 18:22 0:00 /opt/google/chrome/chrome --type=renderer --user-data-dir=${profileDir} --remote-debugging-port=9222`;
+  const sibling = `jesse 3000000 0.1 0.5 123456 78901 ? Sl Dec07 5:00 /opt/google/chrome/chrome --remote-debugging-port=9223 --user-data-dir=${profileDir}-4 --no-first-run`;
+
+  function withFakeProcessTable({ psOutput, listenerPid, psForPid = {} }, fn) {
+    const realCp = require('child_process');
+    const origCp = require.cache['child_process'];
+    let psScans = 0;
+    require.cache['child_process'] = {
+      id: 'child_process', filename: 'child_process', loaded: true,
+      exports: {
+        ...realCp,
+        execSync: () => { psScans++; return psOutput; },
+        execFileSync: (file, args) => {
+          if (file === 'lsof') {
+            if (listenerPid === null) throw new Error('lsof unavailable');
+            return `${listenerPid}\n`;
+          }
+          if (file === 'ps') {
+            const pid = Number(args[1]);
+            return psForPid[pid] || '';
+          }
+          throw new Error(`unexpected execFileSync: ${file}`);
+        },
+      },
+    };
+    try {
+      return fn({ psScans: () => psScans });
+    } finally {
+      if (origCp) require.cache['child_process'] = origCp;
+      else delete require.cache['child_process'];
+    }
+  }
+
+  it('returns the ps-matched main browser, not a renderer or prefix sibling', () => {
+    withFakeProcessTable({ psOutput: `${renderer}\n${sibling}\n${main}`, listenerPid: 2922814 }, () => {
+      assert.deepEqual(
+        findOrphanChromeForProfile('superpowers-chrome'),
+        { pid: 2922814, port: 9222 }
+      );
+    });
+  });
+
+  it('returns null when the port is owned by a different process', () => {
+    withFakeProcessTable({ psOutput: main, listenerPid: 999999 }, () => {
+      assert.equal(findOrphanChromeForProfile('superpowers-chrome'), null);
+    });
+  });
+
+  it('falls back to the ps-matched browser when lsof is unavailable', () => {
+    withFakeProcessTable({ psOutput: main, listenerPid: null }, () => {
+      assert.deepEqual(
+        findOrphanChromeForProfile('superpowers-chrome'),
+        { pid: 2922814, port: 9222 }
+      );
+    });
+  });
+
+  it('resolveProfileChrome uses a verified hint without rescanning ps', () => {
+    withFakeProcessTable({
+      psOutput: main,
+      listenerPid: 4242,
+      psForPid: { 4242: `/opt/google/chrome/chrome --remote-debugging-port=9333 --user-data-dir=${profileDir}` },
+    }, ({ psScans }) => {
+      assert.deepEqual(
+        resolveProfileChrome('superpowers-chrome', { hintPid: 4242, hintPort: 9333 }),
+        { pid: 4242, port: 9333 }
+      );
+      assert.equal(psScans(), 0, 'verified hint must avoid a full ps scan');
+    });
+  });
+
+  it('resolveProfileChrome rejects a verified process whose port was taken', () => {
+    withFakeProcessTable({
+      psOutput: main,
+      listenerPid: 999999,
+      psForPid: { 4242: `/opt/google/chrome/chrome --remote-debugging-port=9333 --user-data-dir=${profileDir}` },
+    }, () => {
+      assert.equal(
+        resolveProfileChrome('superpowers-chrome', { hintPid: 4242, hintPort: 9333 }),
+        null
+      );
+    });
+  });
+
+  it('resolveProfileChrome falls back to a full scan when the hint is not our Chrome', () => {
+    withFakeProcessTable({
+      psOutput: main,
+      listenerPid: 2922814,
+      psForPid: { 4242: '/usr/bin/some-other-program --user-data-dir=/tmp/other' },
+    }, () => {
+      assert.deepEqual(
+        resolveProfileChrome('superpowers-chrome', { hintPid: 4242, hintPort: 9333 }),
+        { pid: 2922814, port: 9222 }
+      );
+    });
   });
 });
 

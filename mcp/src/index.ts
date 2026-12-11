@@ -1355,11 +1355,16 @@ function installHostLifecycleWatch(): (reason: string, code?: number) => void {
     // release the profile lock.
     const finish = () => process.exit(code);
     Promise.resolve()
-      .then(() => (
-        typeof chromeLib.shutdownChrome === 'function'
+      .then(() => {
+        // Shut down every session in this process, not just the MCP's own,
+        // so a multi-session host cannot leave one session's Chrome behind.
+        if (typeof chromeLib.shutdownAllSessions === 'function') {
+          return chromeLib.shutdownAllSessions();
+        }
+        return typeof chromeLib.shutdownChrome === 'function'
           ? chromeLib.shutdownChrome()
-          : undefined
-      ))
+          : undefined;
+      })
       .catch((error) => {
         console.error(`Chrome shutdown failed: ${error?.message ?? error}`);
       })

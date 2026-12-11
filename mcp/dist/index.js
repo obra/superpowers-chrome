@@ -22350,7 +22350,12 @@ function installHostLifecycleWatch() {
     exiting = true;
     console.error(`Chrome MCP server exiting: ${reason}`);
     const finish = () => process.exit(code);
-    Promise.resolve().then(() => typeof chromeLib.shutdownChrome === "function" ? chromeLib.shutdownChrome() : void 0).catch((error2) => {
+    Promise.resolve().then(() => {
+      if (typeof chromeLib.shutdownAllSessions === "function") {
+        return chromeLib.shutdownAllSessions();
+      }
+      return typeof chromeLib.shutdownChrome === "function" ? chromeLib.shutdownChrome() : void 0;
+    }).catch((error2) => {
       console.error(`Chrome shutdown failed: ${error2?.message ?? error2}`);
     }).then(finish, finish);
   };

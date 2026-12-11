@@ -54,6 +54,18 @@ function getChromeProfileDir(profileName = 'superpowers-chrome') {
   return path.join(getXdgCacheHome(), 'superpowers', 'browser-profiles', profileName);
 }
 
+function getManagedProfilesRoot() {
+  return path.join(getXdgCacheHome(), 'superpowers', 'browser-profiles');
+}
+
+// Automatic lifecycle management is restricted to Chrome instances whose
+// user-data-dir is a direct child of our managed profiles root. A browser the
+// human launched with their own profile is never a candidate.
+function isManagedProfileDir(profileDir) {
+  const rel = path.relative(getManagedProfilesRoot(), profileDir);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
 // --- Per-profile meta.json ---
 //
 // Each profile gets a sibling meta.json file next to its data directory:
@@ -69,7 +81,10 @@ function getProfileMetaPath(profileName = 'superpowers-chrome') {
 
 function readProfileMeta(profileName = 'superpowers-chrome') {
   try {
-    const data = fs.readFileSync(getProfileMetaPath(profileName), 'utf8');
+    const metaPath = getProfileMetaPath(profileName);
+    // Do not follow symlinks or block on FIFOs planted in a shared cache.
+    if (!fs.lstatSync(metaPath).isFile()) return null;
+    const data = fs.readFileSync(metaPath, 'utf8');
     return JSON.parse(data);
   } catch {
     return null;
@@ -79,7 +94,10 @@ function readProfileMeta(profileName = 'superpowers-chrome') {
 function writeProfileMeta(profileName, data) {
   const metaPath = getProfileMetaPath(profileName);
   fs.mkdirSync(path.dirname(metaPath), { recursive: true });
-  fs.writeFileSync(metaPath, JSON.stringify(data, null, 2) + '\n');
+  // Write-then-rename so a symlink at metaPath is replaced, not followed.
+  const tmpPath = `${metaPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n');
+  fs.renameSync(tmpPath, metaPath);
 }
 
 function clearProfileMeta(profileName) {
@@ -96,7 +114,11 @@ async function isPortAlive(host, port, expectedPid = null) {
     const data = await chromeHttpAt(host, port, '/json/version');
     if (!data || !data.Browser) return false;
     if (expectedPid) {
-      try { process.kill(expectedPid, 0); } // signal 0 = existence check
+      // A live PID is not enough: it must own this port. Otherwise a stale
+      // meta.json with a recycled PID reconnects to someone else's Chrome.
+      const listenerPid = findPidOnPort(port);
+      if (listenerPid !== null) return listenerPid === Number(expectedPid);
+      try { process.kill(expectedPid, 0); } // no lsof: fall back to existence
       catch { return false; }
     }
     return true;
@@ -206,6 +228,49 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function commandLineMatchesProfile(commandLine, profileDir) {
+  const profilePattern = new RegExp(
+    `(?:^|\\s)--user-data-dir=${escapeRegExp(profileDir)}(?=\\s|$)`
+  );
+  const childTypePattern = /(?:^|\s)--type=/;
+  return profilePattern.test(commandLine) && !childTypePattern.test(commandLine);
+}
+
+// Read a process's full command line, or null if it is gone/unreadable.
+function readProcessCommandLine(pid) {
+  const { execFileSync } = require('child_process');
+  const pidNum = Number(pid);
+  if (!Number.isInteger(pidNum) || pidNum <= 0) return null;
+  try {
+    if (process.platform === 'win32') {
+      const out = execFileSync(
+        'wmic',
+        ['process', 'where', `ProcessId=${pidNum}`, 'get', 'CommandLine', '/value'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const match = out.match(/^CommandLine=(.*)$/m);
+      return match ? match[1].trim() || null : null;
+    }
+    const out = execFileSync('ps', ['-p', String(pidNum), '-o', 'command='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.trim() || null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// True when pid is a main (non --type=) Chrome process using exactly
+// profileDir. This is the identity check every automatic kill/reconnect must
+// pass, so a stale meta.json can never point us at a human's browser or an
+// unrelated process that inherited the port.
+function isProcessForProfile(pid, profileDir) {
+  const commandLine = readProcessCommandLine(pid);
+  if (!commandLine) return false;
+  return commandLineMatchesProfile(commandLine, profileDir);
+}
+
 // Parse `ps auxw` (macOS/Linux) or `wmic process list full` (Windows) output
 // for the MAIN browser process belonging to exactly `profileDir`.
 //
@@ -251,6 +316,41 @@ function parseOrphanChromeFromPs(psOutput, profileDir, platform = process.platfo
   return null;
 }
 
+// `wmic process list full` prints one Key=Value property per line with a
+// blank line between processes. CommandLine and ProcessId are never on the
+// same line, so the line-oriented parser cannot be used for Windows.
+function parseWmicRecords(output) {
+  const records = [];
+  let current = {};
+  const flush = () => {
+    const pid = Number(current.ProcessId);
+    const commandLine = current.CommandLine || '';
+    if (Number.isInteger(pid) && pid > 0 && commandLine) {
+      records.push({ pid, commandLine });
+    }
+    current = {};
+  };
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) { flush(); continue; }
+    const eq = line.indexOf('=');
+    if (eq === -1) continue;
+    current[line.slice(0, eq)] = line.slice(eq + 1);
+  }
+  flush();
+  return records;
+}
+
+function findWmicOrphan(output, profileDir) {
+  for (const { pid, commandLine } of parseWmicRecords(output)) {
+    if (!commandLineMatchesProfile(commandLine, profileDir)) continue;
+    const portMatch = commandLine.match(/(?:^|\s)--remote-debugging-port=(\d+)(?=\s|$)/);
+    if (!portMatch) continue;
+    return { pid, port: parseInt(portMatch[1], 10) };
+  }
+  return null;
+}
+
 // Scan running processes for a Chrome holding our profile's lock.
 // Used to adopt orphan Chrome instances (meta.json missing/stale).
 // Returns { pid, port } for the browser process, or null.
@@ -276,17 +376,47 @@ function findOrphanChromeForProfile(profileName) {
       return null; // Unsupported platform
     }
 
-    const found = parseOrphanChromeFromPs(psOutput, profileDir, process.platform);
+    const found = process.platform === 'win32'
+      ? findWmicOrphan(psOutput, profileDir)
+      : parseOrphanChromeFromPs(psOutput, profileDir, process.platform);
     if (!found) return null;
 
-    // The process listening on the debug port is the browser process. Prefer
-    // it over the ps-scraped PID, which can be stale by the time we use it.
+    // The ps match is the identity. If lsof can tell us who owns the port,
+    // it must be the same process; otherwise the port was reused and this
+    // Chrome is not the thing answering on it.
     const listenerPid = findPidOnPort(found.port);
-    return { pid: listenerPid || found.pid, port: found.port };
+    if (listenerPid !== null && listenerPid !== found.pid) return null;
+    return found;
   } catch (_e) {
     // ps or wmic failed, no process info available
     return null;
   }
+}
+
+// Resolve the Chrome that belongs to profileName, or null. `hintPid`/`hintPort`
+// come from meta.json and avoid a full ps scan when the recorded process is
+// still the exact managed browser. Automatic kill/reconnect paths must use
+// this rather than trusting meta.json or a port alone.
+function resolveProfileChrome(profileName, { hintPid, hintPort } = {}) {
+  const profileDir = getChromeProfileDir(profileName);
+  if (!isManagedProfileDir(profileDir)) return null;
+
+  const pid = Number(hintPid);
+  const port = Number(hintPort);
+  if (
+    Number.isInteger(pid) && pid > 0 &&
+    Number.isInteger(port) && port > 0 &&
+    isProcessForProfile(pid, profileDir)
+  ) {
+    // If lsof can identify the listener, it must be this same process.
+    // Otherwise the meta port was reused by something else.
+    const listenerPid = findPidOnPort(port);
+    if (listenerPid === null || listenerPid === pid) return { pid, port };
+    // The recorded port was reused. Fall through to a full scan so a managed
+    // Chrome that moved to a different port can still be found.
+  }
+
+  return findOrphanChromeForProfile(profileName);
 }
 
 // Chrome's sandbox cannot work as root, and usually not inside containers
@@ -380,6 +510,12 @@ module.exports = {
   findPidOnPort,
   findOrphanChromeForProfile,
   parseOrphanChromeFromPs,
+  parseWmicRecords,
+  findWmicOrphan,
+  getManagedProfilesRoot,
+  isManagedProfileDir,
+  isProcessForProfile,
+  resolveProfileChrome,
   buildChromeArgs,
   sandboxDisableNeeded,
 };

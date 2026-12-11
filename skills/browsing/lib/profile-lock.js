@@ -65,6 +65,8 @@ function isPidAlive(pid) {
 
 function readLockFile(lockPath) {
   try {
+    // A FIFO or symlink in a shared cache must not block or redirect us.
+    if (!fs.lstatSync(lockPath).isFile()) return null;
     const raw = fs.readFileSync(lockPath, 'utf8');
     return JSON.parse(raw);
   } catch {

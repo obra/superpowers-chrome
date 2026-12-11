@@ -22,7 +22,7 @@ const { attachCookies } = require('./lib/cookies');
 const { attachViewport } = require('./lib/viewport');
 const { attachEvaluation } = require('./lib/evaluation');
 const { attachMouse } = require('./lib/mouse');
-const { attachChromeProcess } = require('./lib/chrome-process');
+const { attachChromeProcess, shutdownAllSessions } = require('./lib/chrome-process');
 const { attachCapture } = require('./lib/capture');
 const { attachNavigation } = require('./lib/navigation');
 const { attachKeyboardInput } = require('./lib/keyboard-input');
@@ -430,6 +430,7 @@ function createSession({ host, port, _testFakes } = {}) {
     getBrowserMode,
     getChromePid,
     shutdownChrome,
+    shutdownAllSessions,
     reapIdleChromes,
 
     // Profile management

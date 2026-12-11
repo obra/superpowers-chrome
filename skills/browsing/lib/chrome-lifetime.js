@@ -47,10 +47,23 @@ function parseLifetime(raw) {
 // yet. The caller may supply the meta file's mtime for entries written by
 // older versions that recorded neither timestamp.
 function metaActivityMs(meta, fallbackMtimeMs = null) {
-  const raw = meta && (meta.lastUsedAt || meta.startedAt);
-  const parsed = raw ? Date.parse(raw) : NaN;
-  if (Number.isFinite(parsed)) return parsed;
+  // Try each timestamp independently. A corrupt lastUsedAt must not hide a
+  // valid startedAt.
+  for (const raw of [meta && meta.lastUsedAt, meta && meta.startedAt]) {
+    const parsed = raw ? Date.parse(raw) : NaN;
+    if (Number.isFinite(parsed)) return parsed;
+  }
   return Number.isFinite(fallbackMtimeMs) ? fallbackMtimeMs : null;
+}
+
+// How often reconnect may refresh lastUsedAt. The throttle must be shorter
+// than the idle window, or continuous activity can look idle (e.g. idle:1m
+// with a 60s throttle). Non-idle modes do not reap, so the cap is irrelevant.
+function metaTouchIntervalMs(lifetime) {
+  if (!lifetime || lifetime.mode !== 'idle') return 60_000;
+  const idleMs = Number(lifetime.idleMs);
+  if (!Number.isFinite(idleMs) || idleMs <= 0) return 1_000;
+  return Math.min(60_000, Math.max(1_000, idleMs / 2));
 }
 
 function isIdleExpired(meta, nowMs, idleMs, fallbackMtimeMs = null) {
@@ -74,6 +87,7 @@ module.exports = {
   DEFAULT_LIFETIME,
   parseLifetime,
   metaActivityMs,
+  metaTouchIntervalMs,
   isIdleExpired,
   planIdleReap,
 };
