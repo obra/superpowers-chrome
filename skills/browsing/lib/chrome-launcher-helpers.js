@@ -126,7 +126,7 @@ async function isPortAlive(host, port, expectedPid = null) {
       // meta.json with a recycled PID reconnects to someone else's Chrome.
       const listenerPid = findPidOnPort(port);
       if (listenerPid !== null) return listenerPid === Number(expectedPid);
-      try { process.kill(expectedPid, 0); } // no lsof: fall back to existence
+      try { process.kill(expectedPid, 0); } // listener unidentified: fall back to existence
       catch { return false; }
     }
     return true;
@@ -185,22 +185,117 @@ async function findAvailablePort(start = PORT_RANGE_START, end = PORT_RANGE_END)
   throw new Error(`No available port in range ${start}-${end}`);
 }
 
+const LINUX_PROC_ROOT = '/proc';
+const LINUX_SCAN_TIME_BUDGET_MS = 2000;
+const LSOF_TIMEOUT_MS = 5000;
+
+// Collect inodes of LISTEN sockets whose local port matches `portNum` from one
+// /proc/net/tcp{,6} table. Ports are hex in these tables; state 0A is LISTEN.
+function parseProcNetListenInodes(content, portNum) {
+  const inodes = new Set();
+  for (const line of content.split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 10) continue;
+    if (fields[3].toUpperCase() !== '0A') continue;
+    const localAddress = fields[1];
+    const colon = localAddress.lastIndexOf(':');
+    if (colon === -1) continue;
+    if (parseInt(localAddress.slice(colon + 1), 16) !== portNum) continue;
+    const inode = Number(fields[9]);
+    if (Number.isInteger(inode) && inode > 0) inodes.add(inode);
+  }
+  return inodes;
+}
+
+function readProcListenInodes(portNum, procRoot) {
+  const inodes = new Set();
+  for (const table of ['tcp', 'tcp6']) {
+    let content;
+    try {
+      content = fs.readFileSync(path.join(procRoot, 'net', table), 'utf8');
+    } catch {
+      continue;
+    }
+    for (const inode of parseProcNetListenInodes(content, portNum)) {
+      inodes.add(inode);
+    }
+  }
+  return inodes;
+}
+
+// Readlink-only fd scan: stat/open/access on an fd link target can block on a
+// hung filesystem, while reading the /proc fd symlink itself never does.
+function findPidOnPortLinux(portNum, {
+  procRoot = LINUX_PROC_ROOT,
+  timeBudgetMs = LINUX_SCAN_TIME_BUDGET_MS,
+} = {}) {
+  const deadline = Date.now() + timeBudgetMs;
+  if (Date.now() >= deadline) return null;
+  const inodes = readProcListenInodes(portNum, procRoot);
+  if (inodes.size === 0) return null;
+
+  let entries;
+  try {
+    entries = fs.readdirSync(procRoot);
+  } catch {
+    return null;
+  }
+  const pids = entries
+    .filter((name) => /^[1-9]\d*$/.test(name))
+    .map(Number)
+    .sort((a, b) => a - b);
+
+  for (const pid of pids) {
+    if (Date.now() >= deadline) return null;
+    const fdDir = path.join(procRoot, String(pid), 'fd');
+    let fds;
+    try {
+      fds = fs.readdirSync(fdDir);
+    } catch {
+      continue;
+    }
+    for (const fd of fds) {
+      if (Date.now() >= deadline) return null;
+      let target;
+      try {
+        target = fs.readlinkSync(path.join(fdDir, fd));
+      } catch {
+        continue;
+      }
+      const match = /^socket:\[(\d+)\]$/.exec(target);
+      if (match && inodes.has(Number(match[1]))) return pid;
+    }
+  }
+  return null;
+}
+
 // Find the PID of the process holding `port`, or null if none.
-// Uses platform-native tools — lsof on macOS/Linux, netstat on Windows.
-// Returns null on any failure (parsing, missing tool, no listener).
-function findPidOnPort(port) {
-  const { execFileSync } = require('child_process');
+// Linux reads /proc/socket links; macOS uses a time-bounded lsof; Windows uses
+// netstat. Options are test seams; production calls pass only `port`.
+// Returns null on any failure (parsing, missing tool, timeout, no listener).
+function findPidOnPort(port, {
+  procRoot = LINUX_PROC_ROOT,
+  timeBudgetMs = LINUX_SCAN_TIME_BUDGET_MS,
+  lsofCommand = 'lsof',
+  lsofTimeoutMs = LSOF_TIMEOUT_MS,
+} = {}) {
   // Guard against a non-numeric or out-of-range port before using it.
   const portNum = Number(port);
   if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) {
     return null;
   }
   try {
-    if (process.platform === 'darwin' || process.platform === 'linux') {
+    if (process.platform === 'linux') {
+      return findPidOnPortLinux(portNum, { procRoot, timeBudgetMs });
+    }
+    const { execFileSync } = require('child_process');
+    if (process.platform === 'darwin') {
       // argv form, no shell: the port can never be shell-interpreted.
-      const out = execFileSync('lsof', [`-ti:${portNum}`, '-sTCP:LISTEN'], {
+      const out = execFileSync(lsofCommand, [`-ti:${portNum}`, '-sTCP:LISTEN'], {
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore']
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: lsofTimeoutMs,
+        killSignal: 'SIGKILL',
       }).trim();
       if (!out) return null;
       const first = out.split('\n')[0];
@@ -414,9 +509,9 @@ function findOrphanChromeForProfile(profileName) {
       : parseOrphanChromeFromPs(processList.output, profileDir, process.platform);
     if (!found) return null;
 
-    // The ps match is the identity. If lsof can tell us who owns the port,
-    // it must be the same process; otherwise the port was reused and this
-    // Chrome is not the thing answering on it.
+    // The ps match is the identity. If the listener lookup can tell us who
+    // owns the port, it must be the same process; otherwise the port was
+    // reused and this Chrome is not the thing answering on it.
     const listenerPid = findPidOnPort(found.port);
     if (listenerPid !== null && listenerPid !== found.pid) return null;
     return found;
@@ -463,7 +558,7 @@ function resolveProfileChrome(profileName, { hintPid, hintPort } = {}) {
   if (Number.isInteger(pid) && pid > 0 && Number.isInteger(port) && port > 0) {
     const hintIdentity = isProcessForProfile(pid, profileDir);
     if (hintIdentity === true) {
-      // If lsof can identify the listener, it must be this same process.
+      // If the listener can be identified, it must be this same process.
       // Otherwise the meta port was reused by something else.
       const listenerPid = findPidOnPort(port);
       if (listenerPid === null || listenerPid === pid) return { pid, port };

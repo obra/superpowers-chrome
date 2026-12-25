@@ -126,6 +126,8 @@ describe('findPidOnPort port guard (command-injection regression)', () => {
           assert.equal(calls[0].fn, 'execFileSync', 'must not use a shell');
           assert.equal(calls[0].file, 'lsof');
           assert.deepEqual(calls[0].args, [expectedFlag, '-sTCP:LISTEN']);
+          assert.equal(calls[0].options.timeout, 5000);
+          assert.equal(calls[0].options.killSignal, 'SIGKILL');
           assert.match(expectedFlag, /^-ti:\d+$/);
         }
       },
