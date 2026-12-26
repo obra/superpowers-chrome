@@ -28,6 +28,16 @@ const {
   sandboxDisableNeeded,
 } = require('../../skills/browsing/lib/chrome-launcher-helpers.js');
 
+function withPlatform(platform, fn) {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try {
+    return fn();
+  } finally {
+    Object.defineProperty(process, 'platform', original);
+  }
+}
+
 describe('parseOrphanChromeFromPs', () => {
   const linuxProfile = '/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome';
   const linuxMain = 'jesse     2922814  0.1  0.5 123456 78901 ?        Sl   Dec07   5:00 /opt/google/chrome/chrome --remote-debugging-port=9222 --user-data-dir=/home/jesse/.cache/superpowers/browser-profiles/superpowers-chrome --no-first-run --no-default-browser-check';
@@ -177,9 +187,11 @@ describe('listManagedChromes', () => {
         },
       };
       try {
-        assert.deepEqual(listManagedChromes(), [
-          { profileName: 'marked', pid: 100, port: 9301 },
-        ]);
+        withPlatform('darwin', () => {
+          assert.deepEqual(listManagedChromes(), [
+            { profileName: 'marked', pid: 100, port: 9301 },
+          ]);
+        });
       } finally {
         if (origCp) require.cache['child_process'] = origCp;
         else delete require.cache['child_process'];
@@ -292,6 +304,7 @@ describe('findOrphanChromeForProfile identity', () => {
   function withFakeProcessTable({ psOutput, listenerPid, psForPid = {} }, fn) {
     const realCp = require('child_process');
     const origCp = require.cache['child_process'];
+    const prevXdgCacheHome = process.env.XDG_CACHE_HOME;
     let psScans = 0;
     require.cache['child_process'] = {
       id: 'child_process', filename: 'child_process', loaded: true,
@@ -312,8 +325,13 @@ describe('findOrphanChromeForProfile identity', () => {
       },
     };
     try {
-      return fn({ psScans: () => psScans });
+      // os.platform() follows the process.platform stub, so pin the cache
+      // root to keep the fixture's profile path stable across platforms.
+      process.env.XDG_CACHE_HOME = getXdgCacheHome();
+      return withPlatform('darwin', () => fn({ psScans: () => psScans }));
     } finally {
+      if (prevXdgCacheHome === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = prevXdgCacheHome;
       if (origCp) require.cache['child_process'] = origCp;
       else delete require.cache['child_process'];
     }
