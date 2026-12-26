@@ -230,7 +230,6 @@ function findPidOnPortLinux(portNum, {
   timeBudgetMs = LINUX_SCAN_TIME_BUDGET_MS,
 } = {}) {
   const deadline = Date.now() + timeBudgetMs;
-  if (Date.now() >= deadline) return null;
   const inodes = readProcListenInodes(portNum, procRoot);
   if (inodes.size === 0) return null;
 
